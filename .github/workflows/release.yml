@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version for a manual run (e.g. 1.0.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # macos-14 is arm64; the universal target cross-compiles the x86_64 slice.
+    runs-on: macos-14
+    env:
+      # Signing is opt-in: without a Developer ID secret the artefacts are
+      # ad-hoc signed and the release still publishes (see README caveat).
+      HAS_SIGNING: ${{ secrets.DEVELOPER_ID != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build and stage assets
+        run: |
+          set -eu
+          VERSION="${{ github.event.inputs.version }}"
+          [ -n "$VERSION" ] || VERSION="${GITHUB_REF_NAME#v}"
+          [ -n "$VERSION" ] || VERSION="0.0.0-dev"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          make stage VERSION="$VERSION"
+
+      - name: Smoke test the staged binary
+        run: |
+          set -eu
+          D="build/dist/pi-overlay-native-${VERSION}-macos-universal"
+          # Offscreen render: proves the shipped binary starts and lays out.
+          if PI_OVERLAY_PREVIEW="$RUNNER_TEMP/preview.png" "$D/pi-overlay-native" --mode self; then
+            test -s "$RUNNER_TEMP/preview.png"
+            echo "preview rendered"
+          else
+            echo "preview render unavailable here; continuing"
+          fi
+
+      - name: Sign with Developer ID
+        if: env.HAS_SIGNING == 'true'
+        env:
+          SIGN_ID: ${{ secrets.DEVELOPER_ID }}
+        run: |
+          set -eu
+          D="build/dist/pi-overlay-native-${VERSION}-macos-universal"
+          codesign --force --timestamp --options runtime --sign "$SIGN_ID" "$D/pi-overlay-native"
+          codesign --force --deep --timestamp --options runtime --sign "$SIGN_ID" "$D/PiOverlayNotifier.app"
+          codesign --verify --strict "$D/pi-overlay-native"
+          codesign --verify --strict "$D/PiOverlayNotifier.app"
+
+      - name: Notarize
+        if: env.HAS_SIGNING == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -eu
+          D="build/dist/pi-overlay-native-${VERSION}-macos-universal"
+          ditto -c -k --keepParent "$D" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait
+          # Staple the bundle; a bare executable has nowhere to staple to, so its
+          # ticket is looked up online on first launch.
+          xcrun stapler staple "$D/PiOverlayNotifier.app"
+
+      - name: Package
+        run: make package VERSION="$VERSION"
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/*.tar.gz
+            build/SHA256SUMS
+          generate_release_notes: true

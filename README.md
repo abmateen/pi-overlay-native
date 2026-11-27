@@ -284,11 +284,39 @@ On-device recognition is used when the installed speech recognizer supports it.
 
 ## Requirements
 
-- macOS
-- Xcode Command Line Tools (`swiftc`)
+- macOS 13 or later
+- Xcode Command Line Tools (`swiftc`) — only needed to build from source
 - `pi` installed
 - A terminal session running `pi` (`tty` mode) or Terminal.app (`self-tui` mode)
 - Key-based SSH access to any remote host you want to use in a remote tab
+
+## Install from a release
+
+No Xcode needed: the release tarball carries a universal (`arm64` + `x86_64`)
+binary, the extension, `markdown-it.min.js` and the notifier app.
+
+```bash
+tar xzf pi-overlay-native-<version>-macos-universal.tar.gz
+cd pi-overlay-native-<version>-macos-universal
+./install.sh
+```
+
+`install.sh` copies the binary, `markdown-it.min.js` and the extension into
+`~/.pi/agent/extensions/tty-overlay` (as `index.ts`), removes legacy binary
+names left by older installs, installs `PiOverlayNotifier.app` into
+`~/Applications`, and clears the quarantine flag from the downloaded binary.
+The last point matters: pi spawns the overlay itself, so a Gatekeeper prompt
+could never be answered — a quarantined binary would just fail to launch.
+
+Then restart pi (or `/reload`) and run `/overlay` in the terminal you want to
+type into. In tty mode the overlay opens as the compact capsule; `/overlay`
+again stops it.
+
+Releases are **signed with a Developer ID and notarized when the repository has
+`DEVELOPER_ID`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` secrets**
+configured; otherwise they are ad-hoc signed, which is fine for the
+`curl`/`tar` install above but shows the unidentified-developer dialog if the
+tarball came from a browser with quarantine already applied.
 
 ## Build
 
@@ -300,6 +328,13 @@ This produces:
 
 ```text
 pi-overlay-native
+```
+
+For the release artefacts (universal binary, notifier, `.tar.gz` +
+`SHA256SUMS` in `build/`):
+
+```bash
+make dist VERSION=1.0.0
 ```
 
 Notifications need the helper app, which has to live in a stable location for
@@ -680,4 +715,5 @@ The Swift binary supports:
 
 ## License
 
-MIT
+MIT — see `LICENSE`. Third-party components shipped with the binary (currently
+`markdown-it`) are listed in `THIRD-PARTY.md` with their own licence text.

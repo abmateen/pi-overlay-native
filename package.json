@@ -1,11 +1,32 @@
 {
   "name": "pi-overlay-native",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "Native macOS overlay UI for pi sessions",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abmateen/pi-overlay-native.git"
+  },
+  "keywords": [
+    "pi",
+    "pi-extension",
+    "macos",
+    "overlay",
+    "appkit"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
   "scripts": {
     "build": "make",
-    "clean": "make clean"
+    "clean": "make clean",
+    "dist": "make dist"
   }
 }
