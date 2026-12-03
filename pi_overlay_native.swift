@@ -3418,6 +3418,9 @@ final class RpcTab {
     var pendingSessionName: String?
     /// Set while /reload is restarting the RPC child.
     var reloadPending = false
+    /// Pending `get_available_models` polls after a model refresh restart. pi's
+    /// catalog fetch is fire-and-forget, so the first reply can still be stale.
+    var modelRefreshRetries = 0
     /// Set while a compaction is running for this tab. Compaction makes its own
     /// model call that can take far longer than a flash, so the status has to hold
     /// until `compaction_end` rather than reverting after 1.4s.
@@ -3889,7 +3892,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             symbol: "arrow.clockwise",
             size: 13,
             tint: Theme.textSecondary,
-            tooltip: "Refresh the available models"
+            tooltip: "Refresh the model list (restarts pi, resumes this session)"
         )
         modelRefreshButton.isHidden = mode != .selfHost
         container.addSubview(modelRefreshButton)
@@ -6963,13 +6966,17 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
                 case "get_available_models":
                     if let models = data?["models"] as? [[String: Any]] {
+                        let before = Set((tab.models ?? []).compactMap { $0["id"] as? String })
+                        let after = Set(models.compactMap { $0["id"] as? String })
                         tab.models = models
                         if isActive {
                             rebuildModelMenu()
-                            if statusLabel.stringValue == "REFRESHING MODELS" {
+                            if tab.modelRefreshRetries > 0
+                                || statusLabel.stringValue == "REFRESHING MODELS" {
+                                let added = after.subtracting(before).sorted()
                                 debugLog(
-                                    "model refresh done tab=\(tabTitle(tab)) "
-                                        + "models=\(models.count)"
+                                    "model refresh done tab=\(tabTitle(tab)) models=\(models.count) "
+                                        + "added=\(added.joined(separator: ","))"
                                 )
                                 flashStatus("MODELS REFRESHED", tone: .ok)
                             }
@@ -8124,6 +8131,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         focusOverlay()
     }
 
+    /// Refreshes the model list. `get_available_models` only re-reads the running
+    /// child's snapshot; pi fetches provider catalogs once, when the RPC child
+    /// starts, so a model added since then needs a new child. The restart resumes
+    /// the tab's own session file, so the conversation and panel come back.
     @objc private func refreshModels() {
         guard mode == .selfHost,
               let tab = activeRpcTab,
@@ -8132,11 +8143,43 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             flashStatus("NO PI SESSION", tone: .bad)
             return
         }
-        session.requestModels()
+        // A restart aborts whatever the child is doing, so refuse while busy.
+        guard !session.isStreaming, tab.status != .processing, !tab.isCompacting else {
+            flashStatus("BUSY — TRY AGAIN WHEN IDLE", tone: .warn)
+            return
+        }
+
         spinModelRefreshButton()
         statusLabel.stringValue = "REFRESHING MODELS"
         statusLabel.textColor = .systemOrange
-        debugLog("model refresh requested tab=\(tabTitle(tab))")
+        debugLog(
+            "model refresh requested tab=\(tabTitle(tab)) "
+                + "restart=\(tab.sessionFile != nil) file="
+                + "\((tab.sessionFile as NSString?)?.lastPathComponent ?? "none")"
+        )
+
+        if tab.sessionFile != nil, let directory = tab.directory {
+            tab.modelRefreshRetries = 3
+            startRpcSession(in: tab, directory: directory, resumeLatest: true)
+            scheduleModelRefreshRetry(tab)
+        } else {
+            // No pinned session file to resume: keep this child and settle for
+            // its snapshot rather than risk resuming an unrelated session.
+            session.requestModels()
+        }
+    }
+
+    /// pi's startup catalog refresh is fire-and-forget, so the first
+    /// `get_available_models` after a restart can still answer from the old
+    /// snapshot. Re-ask a few times instead of leaving a stale list on screen.
+    private func scheduleModelRefreshRetry(_ tab: RpcTab) {
+        guard tab.modelRefreshRetries > 0 else { return }
+        tab.modelRefreshRetries -= 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak tab] in
+            guard let self, let tab, let session = tab.session, session.isRunning else { return }
+            session.requestModels()
+            self.scheduleModelRefreshRetry(tab)
+        }
     }
 
     private func spinModelRefreshButton() {

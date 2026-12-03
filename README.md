@@ -75,8 +75,12 @@ move it.
 - `[model ▾]` lists the configured pi models as `provider/model` (the same
   reference pi's `--model` flag takes) and switches the active tab's RPC session
   with `set_model`. The provider's display name is in the item tooltip. The
-  **↻** button beside it re-reads `get_available_models` (useful after changing
-  provider configuration) and spins while the request is in flight.
+  **↻** button beside it refreshes the catalogue: pi re-reads provider catalogs
+  only when its RPC child starts, and `get_available_models` just re-reads that
+  child's snapshot, so the button restarts the child (resuming this tab's session
+  file, so the conversation comes back) and then re-asks. A model added to the
+  provider since launch appears after that, not before. The button spins while
+  the restart runs, and is refused while a turn or a compaction is in flight.
 - `pi 42165` is the live RPC child PID for the active tab.
 - The **Sessions** row is a dropdown listing the saved conversations for the
   active tab's directory, newest first. Entries show the session name (or the
@@ -119,7 +123,7 @@ move it.
 | **Ctrl + W** | Close the active tab |
 | **Cmd + 1…9** | Jump to the 1st…9th tab |
 | **Model dropdown** | Switch the active tab's model without restarting pi |
-| **↻ model refresh** | Reload the available model list from pi (next to the model dropdown) |
+| **↻ model refresh** | Fetch newly added models: restarts the active tab's pi child (resuming its session) because pi only re-reads provider catalogs at launch. Refused while busy |
 | **Reasoning dropdown** 🧠 | Set the thinking effort for the active tab's model; reads as a label when the model supports only `off` (see [Reasoning effort](#reasoning-effort)) |
 | **Sessions dropdown** | Resume a saved session from this folder in the active tab |
 | **Connect to Remote Host…** | Folder dropdown → run `pi --mode rpc` on another machine over SSH (see [Remote sessions](#remote-sessions-ssh)) |
@@ -463,6 +467,11 @@ sometimes padded with generated ids) and selecting an entry sends `set_model`.
 Switching sessions also re-reads the model that session last used. The session,
 conversation, and RPC child stay alive; the new model applies to subsequent
 turns.
+
+`get_available_models` answers from the child's in-memory snapshot; the snapshot
+is refreshed from the provider once, when the child starts (pi's RPC mode has no
+refresh command). That is why **↻** restarts the child instead of just
+re-requesting the list.
 
 This means no Terminal window, no TIOCSTI, and no Automation or Accessibility
 permission. Folder switching and session management happen entirely in the
