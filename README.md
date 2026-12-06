@@ -299,11 +299,39 @@ On-device recognition is used when the installed speech recognizer supports it.
 No Xcode needed: the release tarball carries a universal (`arm64` + `x86_64`)
 binary, the extension, `markdown-it.min.js` and the notifier app.
 
+### One-liner
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/abmateen/pi-overlay-native/main/install.sh | sh
+```
+
+That fetches the latest release, verifies the tarball's SHA256 against the
+release's `SHA256SUMS`, and installs it. To pin a version (recommended in
+scripts, and what the tag-pinned URL gives you):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/abmateen/pi-overlay-native/v1.0.0/install.sh \
+  | sh -s -- --version 1.0.0
+```
+
+Options: `--dir PATH` (extension directory, default
+`~/.pi/agent/extensions/tty-overlay`; also `PI_OVERLAY_EXT_DIR`),
+`--no-notifier`, `--dry-run`, `--uninstall`, `--keep-notifier`, `--help`.
+`PI_OVERLAY_ASSET_BASE` points the download at a mirror or an air-gapped copy
+of the release instead of GitHub Releases.
+
+### From an unpacked tarball
+
 ```bash
 tar xzf pi-overlay-native-<version>-macos-universal.tar.gz
 cd pi-overlay-native-<version>-macos-universal
 ./install.sh
 ```
+
+The same script runs in both modes; from a directory holding a built binary it
+installs those files and skips the download.
+
+### What it installs
 
 `install.sh` copies the binary, `markdown-it.min.js` and the extension into
 `~/.pi/agent/extensions/tty-overlay` (as `index.ts`), removes legacy binary
@@ -315,6 +343,10 @@ could never be answered — a quarantined binary would just fail to launch.
 Then restart pi (or `/reload`) and run `/overlay` in the terminal you want to
 type into. In tty mode the overlay opens as the compact capsule; `/overlay`
 again stops it.
+
+`./install.sh --uninstall` removes the installed files and (unless
+`--keep-notifier`) the notifier app, and leaves `~/.config/pi-overlay`
+(profiles) alone.
 
 Releases are **signed with a Developer ID and notarized when the repository has
 `DEVELOPER_ID`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` secrets**

@@ -94,7 +94,9 @@ stage: universal notifier
 
 package:
 	cd build/dist && tar czf "../$(DIST_NAME).tar.gz" "$(DIST_NAME)"
-	cd build/dist && shasum -a 256 "../$(DIST_NAME).tar.gz" > ../SHA256SUMS
+	# Write the checksum with the bare asset name: this is what `shasum -a 256
+	# -c` and the install.sh download path expect in release assets.
+	cd build && shasum -a 256 "$(DIST_NAME).tar.gz" > SHA256SUMS
 	@cat build/SHA256SUMS
 
 dist: stage package
