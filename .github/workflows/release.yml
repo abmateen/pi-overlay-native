@@ -7,7 +7,7 @@ on:
     inputs:
       version:
         description: "Version for a manual run (e.g. 1.0.0)"
-        required: false
+        required: true
         default: ""
 
 permissions:
@@ -27,11 +27,23 @@ jobs:
           fetch-depth: 0
 
       - name: Build and stage assets
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           set -eu
-          VERSION="${{ github.event.inputs.version }}"
-          [ -n "$VERSION" ] || VERSION="${GITHUB_REF_NAME#v}"
-          [ -n "$VERSION" ] || VERSION="0.0.0-dev"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            # A dispatch run has no tag ref; GITHUB_REF_NAME would be the branch
+            # ("main"), so the version must come from the input.
+            VERSION="$INPUT_VERSION"
+            if [ -z "$VERSION" ]; then
+              echo "::error::workflow_dispatch needs a version input (e.g. 1.0.0)"
+              exit 1
+            fi
+          else
+            VERSION="$GITHUB_REF_NAME"
+          fi
+          # Accept both "1.0.0" and "v1.0.0"; the release publishes v$VERSION.
+          VERSION="${VERSION#v}"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           make stage VERSION="$VERSION"
 
