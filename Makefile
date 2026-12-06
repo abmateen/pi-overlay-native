@@ -19,9 +19,19 @@ DIST_STAGE := build/dist/$(DIST_NAME)
 
 NOTIFIER := PiOverlayNotifier.app
 NOTIFIER_DIR := build/$(NOTIFIER)
+APP := PiOverlay.app
+APP_BUNDLE := build/$(APP)
+# CFBundleShortVersionString wants numbers: turn "v1.0.0-3-gabc-dirty" into
+# "1.0.0". Release builds pass a plain VERSION, dev builds come from git describe.
+BUNDLE_VERSION ?= $(shell printf '%s' '$(VERSION)' | sed -E 's/^v//; s/-.*//')
+PLISTBUDDY := /usr/libexec/PlistBuddy
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
-.PHONY: all clean run notifier install-notifier install-extension universal stage package dist
+# The app lives in Applications; the pi extension is the only thing that goes
+# into pi's extension directory.
+APPS_DIR ?= $(shell if [ -w /Applications ]; then echo /Applications; else echo $(HOME)/Applications; fi)
+
+.PHONY: all clean run notifier install-notifier app install-app install-extension universal stage package dist
 
 all: $(BIN)
 
@@ -49,21 +59,55 @@ install-notifier: $(NOTIFIER_DIR)
 	$(LSREGISTER) -f "$(HOME)/Applications/$(NOTIFIER)"
 	@echo "installed $(HOME)/Applications/$(NOTIFIER)"
 
+# Build the app bundle from a binary; $(1) is the executable.
+# The extension, the markdown renderer and the notifier helper travel inside
+# Contents/Resources so one app is the whole install.
+define build_app_bundle
+	rm -rf "$(APP_BUNDLE)"
+	mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"
+	cp Info.plist "$(APP_BUNDLE)/Contents/Info.plist"
+	$(PLISTBUDDY) -c "Set :CFBundleShortVersionString $(BUNDLE_VERSION)" "$(APP_BUNDLE)/Contents/Info.plist" >/dev/null
+	$(PLISTBUDDY) -c "Set :CFBundleVersion $(BUNDLE_VERSION)" "$(APP_BUNDLE)/Contents/Info.plist" >/dev/null
+	cp "$(1)" "$(APP_BUNDLE)/Contents/MacOS/$(BIN)"
+	cp markdown-it.min.js extension.ts "$(APP_BUNDLE)/Contents/Resources/"
+	cp -R "$(NOTIFIER_DIR)" "$(APP_BUNDLE)/Contents/Resources/"
+	$(CODESIGN) --force --deep --sign - "$(APP_BUNDLE)"
+endef
+
+app: $(BIN) notifier
+	$(call build_app_bundle,$(CURDIR)/$(BIN))
+
+install-app: app
+	mkdir -p "$(APPS_DIR)"
+	rm -rf "$(APPS_DIR)/$(APP)"
+	cp -R "$(APP_BUNDLE)" "$(APPS_DIR)/"
+	xattr -dr com.apple.quarantine "$(APPS_DIR)/$(APP)" 2>/dev/null || true
+	$(LSREGISTER) -f "$(APPS_DIR)/$(APP)" >/dev/null 2>&1 || true
+	@echo "app installed in $(APPS_DIR)/$(APP)"
+
 clean:
 	rm -f $(BIN) $(LEGACY_BIN)
-	rm -rf build/$(NOTIFIER) $(UNIVERSAL_DIR) build/dist build/*.tar.gz build/SHA256SUMS
+	rm -rf build/$(NOTIFIER) build/$(APP) $(UNIVERSAL_DIR) build/dist build/*.tar.gz build/SHA256SUMS
 
-# Install the pi extension as symlinks into this checkout. A copied extension
-# keeps running the binary from the day it was copied — which is how a tty
-# overlay without compact mode ended up being spawned — so link instead.
+# Only the pi extension is installed here: index.ts points at this checkout so
+# extension changes are picked up by /reload. The app comes from
+# `make install-app` (or the release installer) and is resolved from
+# Applications by extension.ts.
 ext_install_dir := $(HOME)/.pi/agent/extensions/tty-overlay
 
-install-extension: $(BIN)
+install-extension:
 	mkdir -p "$(ext_install_dir)"
 	ln -sf "$(CURDIR)/extension.ts" "$(ext_install_dir)/index.ts"
-	ln -sf "$(CURDIR)/$(BIN)" "$(ext_install_dir)/$(BIN)"
-	ln -sf "$(CURDIR)/markdown-it.min.js" "$(ext_install_dir)/markdown-it.min.js"
-	rm -f "$(ext_install_dir)/tty_overlay_native" $(addprefix $(ext_install_dir)/,$(LEGACY_BIN))
+	# Drop the binary/renderer symlinks the old target created; only the
+	# extension belongs in pi now. Real files from a release install are left
+	# alone so this cannot delete a working install.
+	for f in $(BIN) markdown-it.min.js; do \
+		if [ -L "$(ext_install_dir)/$$f" ]; then rm -f "$(ext_install_dir)/$$f"; fi; \
+	done
+	rm -f $(addprefix $(ext_install_dir)/,$(LEGACY_BIN))
+	@if [ ! -d "$(APPS_DIR)/$(APP)" ] && [ ! -d "$(HOME)/Applications/$(APP)" ]; then \
+		echo "note: $(APP) not found; install it with 'make install-app' (or the release installer)"; \
+	fi
 	@echo "extension installed in $(ext_install_dir) (symlinked to this checkout)"
 
 run: $(BIN)
@@ -82,14 +126,15 @@ universal:
 	$(CODESIGN) --force --sign - $(UNIVERSAL_DIR)/$(BIN)
 	@file $(UNIVERSAL_DIR)/$(BIN)
 
-# Everything a user needs, in the layout install.sh expects. Split from
-# `package` so CI can sign/notarize the staged files before taring them.
+# Everything a user needs, in the layout install.sh expects: the app bundle
+# (which carries the extension, renderer and notifier) plus the installer and
+# docs. Split from `package` so CI can sign/notarize before taring.
 stage: universal notifier
+	$(call build_app_bundle,$(CURDIR)/$(UNIVERSAL_DIR)/$(BIN))
 	rm -rf build/dist
 	mkdir -p "$(DIST_STAGE)"
-	cp $(UNIVERSAL_DIR)/$(BIN) markdown-it.min.js extension.ts install.sh \
-		LICENSE THIRD-PARTY.md README.md "$(DIST_STAGE)/"
-	cp -R $(NOTIFIER_DIR) "$(DIST_STAGE)/"
+	cp -R "$(APP_BUNDLE)" "$(DIST_STAGE)/"
+	cp install.sh LICENSE THIRD-PARTY.md README.md "$(DIST_STAGE)/"
 	@echo "staged $(DIST_STAGE)"
 
 package:

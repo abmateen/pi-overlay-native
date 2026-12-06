@@ -5,13 +5,13 @@
   <key>CFBundleIdentifier</key>
   <string>com.abmateen.pi-overlay</string>
   <key>CFBundleName</key>
-  <string>PiOverlayNative</string>
+  <string>Pi Overlay</string>
   <key>CFBundleExecutable</key>
   <string>pi-overlay-native</string>
   <key>LSUIElement</key>
   <true/>
   <key>CFBundleDisplayName</key>
-  <string>pi-overlay-native</string>
+  <string>Pi Overlay</string>
   <key>CFBundleVersion</key>
   <string>1.0</string>
   <key>CFBundleShortVersionString</key>
@@ -21,10 +21,10 @@
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>pi-overlay-native uses the microphone for voice input.</string>
+  <string>Pi Overlay uses the microphone for voice input.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
-  <string>pi-overlay-native converts speech to text for the terminal input.</string>
+  <string>Pi Overlay converts speech to text for the terminal input.</string>
   <key>NSAppleEventsUsageDescription</key>
-  <string>pi-overlay-native opens pi in a Terminal window and sends your prompt to it.</string>
+  <string>Pi Overlay opens pi in a Terminal window and sends your prompt to it.</string>
 </dict>
 </plist>

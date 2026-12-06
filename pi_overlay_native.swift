@@ -7515,9 +7515,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     }
 
     private static func markdownHTML() -> String {
-        let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-        let jsURL = exeDir.appendingPathComponent("markdown-it.min.js")
-        let js = (try? String(contentsOf: jsURL, encoding: .utf8)) ?? ""
+        let js = overlayResourceURL("markdown-it.min.js")
+            .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
 
         return """
         <!doctype html>
@@ -8676,22 +8675,27 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// not launched as an app bundle, which is how the pi extension starts the
     /// overlay, so posting goes through this bundle instead.
     private var notificationHelperURL: URL? {
-        var candidates: [String] = []
+        var candidates: [URL] = []
         if let override = ProcessInfo.processInfo.environment["PI_OVERLAY_NOTIFIER"] {
-            candidates.append(override)
+            candidates.append(URL(fileURLWithPath: override))
+        }
+        // Newer installs nest the helper inside the app bundle so one app is
+        // the whole install; the other paths keep existing installs working.
+        if let bundled = overlayResourceURL("PiOverlayNotifier.app") {
+            candidates.append(bundled)
         }
         candidates.append(
             FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Applications/PiOverlayNotifier.app").path
+                .appendingPathComponent("Applications/PiOverlayNotifier.app")
         )
         candidates.append(
             URL(fileURLWithPath: CommandLine.arguments[0])
                 .deletingLastPathComponent()
-                .appendingPathComponent("PiOverlayNotifier.app").path
+                .appendingPathComponent("PiOverlayNotifier.app")
         )
 
         return candidates
-            .map { URL(fileURLWithPath: $0) }
+            .map { URL(fileURLWithPath: $0.path) }
             .first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
@@ -9959,10 +9963,75 @@ func controllingTTY() -> String? {
     return tty.isEmpty ? nil : tty
 }
 
-func parseArgs() -> (Mode, String?, String?) {
+/// A file shipped with the overlay: `PiOverlay.app/Contents/Resources` when it
+/// runs from an app bundle, next to the executable for a bare `make` build.
+/// A bare build keeps markdown-it.min.js, the notifier and extension.ts beside
+/// the binary, so both layouts have to resolve.
+func overlayResourceURL(_ name: String) -> URL? {
+    var candidates: [URL] = []
+    if let resources = Bundle.main.resourceURL {
+        candidates.append(resources.appendingPathComponent(name))
+    }
+    let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    candidates.append(exeDir.appendingPathComponent(name))
+    candidates.append(
+        exeDir.deletingLastPathComponent()
+            .appendingPathComponent("Resources")
+            .appendingPathComponent(name)
+    )
+    return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+}
+
+/// `--install-extension` writes only pi's extension entry point; the app stays
+/// where it is (normally Applications) and the extension resolves it from there.
+enum ExtensionInstaller {
+    static func run(extDirOverride: String?) -> Int32 {
+        guard let source = overlayResourceURL("extension.ts") else {
+            FileHandle.standardError.write(Data(
+                "pi-overlay-native: extension.ts not found in the app bundle\n".utf8
+            ))
+            return 1
+        }
+
+        let raw = extDirOverride ?? ProcessInfo.processInfo.environment["PI_OVERLAY_EXT_DIR"]
+        let dir: URL
+        if let raw, !raw.isEmpty {
+            dir = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
+        } else {
+            dir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".pi/agent/extensions/tty-overlay")
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let entry = dir.appendingPathComponent("index.ts")
+            // removeItem also removes a dangling symlink that fileExists misses.
+            try? FileManager.default.removeItem(at: entry)
+            do {
+                // A symlink keeps the entry point in step with app updates.
+                try FileManager.default.createSymbolicLink(at: entry, withDestinationURL: source)
+            } catch {
+                try FileManager.default.copyItem(at: source, to: entry)
+            }
+            print("installed pi extension: \(entry.path)")
+            print("source: \(source.path)")
+            print("next: restart pi (or /reload), then run /overlay")
+            return 0
+        } catch {
+            FileHandle.standardError.write(Data(
+                "pi-overlay-native: could not install the extension: \(error.localizedDescription)\n".utf8
+            ))
+            return 1
+        }
+    }
+}
+
+func parseArgs() -> (Mode, String?, String?, Bool, String?) {
     var mode: Mode = .selfHost
     var ttyPath: String? = nil
     var directory: String? = nil
+    var installExtension = false
+    var extDir: String? = nil
     let args = Array(CommandLine.arguments.dropFirst())
     var i = 0
     while i < args.count {
@@ -9986,13 +10055,22 @@ func parseArgs() -> (Mode, String?, String?) {
             if i + 1 < args.count { directory = args[i + 1]; i += 1 }
         } else if arg.hasPrefix("--dir=") {
             directory = String(arg.dropFirst("--dir=".count))
+        } else if arg == "--install-extension" {
+            installExtension = true
+        } else if arg == "--ext-dir" {
+            if i + 1 < args.count { extDir = args[i + 1]; i += 1 }
+        } else if arg.hasPrefix("--ext-dir=") {
+            extDir = String(arg.dropFirst("--ext-dir=".count))
         }
         i += 1
     }
-    return (mode, ttyPath, directory)
+    return (mode, ttyPath, directory, installExtension, extDir)
 }
 
-var (mode, ttyPath, directory) = parseArgs()
+var (mode, ttyPath, directory, installExtension, extDir) = parseArgs()
+if installExtension {
+    exit(ExtensionInstaller.run(extDirOverride: extDir))
+}
 if mode == .tty && (ttyPath == nil || ttyPath?.isEmpty == true) {
     ttyPath = controllingTTY()
 }

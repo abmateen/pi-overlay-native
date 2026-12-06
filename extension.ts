@@ -6,6 +6,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 
 const EXT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const BINARY_NAME = "pi-overlay-native";
+const APP_NAME = "PiOverlay.app";
 const LEGACY_BINARY_NAMES = ["pi-oui", "pi-overlay", "tty_overlay_native"];
 
 let overlay: ChildProcess | null = null;
@@ -39,8 +40,20 @@ function currentTTY(): string | null {
 }
 
 function resolveBinary(ctx: ExtensionContext): string | null {
+	const home = process.env.HOME ?? "";
+	// The app is installed in Applications; the extension in pi's extension
+	// dir only holds index.ts. App-bundle paths come first so a binary left
+	// behind by the old loose layout cannot shadow the installed app.
+	const appRoots = [
+		path.join(home, "Applications", APP_NAME),
+		path.join("/Applications", APP_NAME),
+	];
 	const candidates = [
 		process.env.PI_OVERLAY_BIN,
+		...appRoots.map((root) => path.join(root, "Contents", "MacOS", BINARY_NAME)),
+		// index.ts may be a symlink into Contents/Resources, so import.meta.url
+		// can resolve there: look across to Contents/MacOS.
+		path.join(EXT_DIR, "..", "MacOS", BINARY_NAME),
 		path.join(EXT_DIR, BINARY_NAME),
 		...LEGACY_BINARY_NAMES.map((name) => path.join(EXT_DIR, name)),
 		path.join(EXT_DIR, "build", BINARY_NAME),
