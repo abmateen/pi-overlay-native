@@ -49,12 +49,14 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           make stage VERSION="$VERSION"
 
-      - name: Smoke test the staged binary
+      - name: Smoke test the staged app
         run: |
           set -eu
           D="build/dist/pi-overlay-native-${VERSION}-macos-universal"
-          # Offscreen render: proves the shipped binary starts and lays out.
-          if PI_OVERLAY_PREVIEW="$RUNNER_TEMP/preview.png" "$D/pi-overlay-native" --mode self; then
+          APP="$D/PiOverlay.app"
+          test -d "$APP"
+          # Offscreen render: proves the shipped app starts and lays out.
+          if PI_OVERLAY_PREVIEW="$RUNNER_TEMP/preview.png" "$APP/Contents/MacOS/pi-overlay-native" --mode self; then
             test -s "$RUNNER_TEMP/preview.png"
             echo "preview rendered"
           else
@@ -68,10 +70,13 @@ jobs:
         run: |
           set -eu
           D="build/dist/pi-overlay-native-${VERSION}-macos-universal"
-          codesign --force --timestamp --options runtime --sign "$SIGN_ID" "$D/pi-overlay-native"
-          codesign --force --deep --timestamp --options runtime --sign "$SIGN_ID" "$D/PiOverlayNotifier.app"
-          codesign --verify --strict "$D/pi-overlay-native"
-          codesign --verify --strict "$D/PiOverlayNotifier.app"
+          APP="$D/PiOverlay.app"
+          # Sign inside out: the nested helper first, then the app that contains
+          # it, so the seal covers the helper's signature.
+          codesign --force --timestamp --options runtime --sign "$SIGN_ID" \
+            "$APP/Contents/Resources/PiOverlayNotifier.app"
+          codesign --force --deep --timestamp --options runtime --sign "$SIGN_ID" "$APP"
+          codesign --verify --strict --deep "$APP"
 
       - name: Notarize
         if: env.HAS_SIGNING == 'true'
@@ -82,13 +87,14 @@ jobs:
         run: |
           set -eu
           D="build/dist/pi-overlay-native-${VERSION}-macos-universal"
-          ditto -c -k --keepParent "$D" "$RUNNER_TEMP/notarize.zip"
+          APP="$D/PiOverlay.app"
+          # Notarize the bundle itself so the ticket can be stapled; a bare
+          # executable has nowhere to staple to.
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
           xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
             --password "$APPLE_APP_PASSWORD" --wait
-          # Staple the bundle; a bare executable has nowhere to staple to, so its
-          # ticket is looked up online on first launch.
-          xcrun stapler staple "$D/PiOverlayNotifier.app"
+          xcrun stapler staple "$APP"
 
       - name: Package
         run: make package VERSION="$VERSION"

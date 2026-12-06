@@ -66,6 +66,23 @@ The rule that saves the most time: **RPC data is per tab (`RpcTab`), tty data is
 controller-wide.** Write both, or your feature works in one mode and is empty in the
 other (`RpcTab.thinkingLevel` / `eventThinkingLevel` is the current example).
 
+## Distribution layout
+
+Two places, and one of them is only a link:
+
+- **App** — `PiOverlay.app` in `/Applications` (or `~/Applications`). It carries
+  `Contents/MacOS/pi-overlay-native` plus `extension.ts`, `markdown-it.min.js`
+  and `PiOverlayNotifier.app` in `Contents/Resources`.
+- **pi extension** — `~/.pi/agent/extensions/tty-overlay/index.ts`, a symlink to
+  the app's `extension.ts`. `--install-extension` / `make install-extension`
+  write only this link; `make install-app` / `install.sh` install the app.
+
+`overlayResourceURL(_:)` resolves a shipped file from `Bundle.main.resourceURL`
+first and falls back to the executable's directory, so a bare `make` build and
+the app bundle both work. `extension.ts::resolveBinary()` checks the app bundles
+in `~/Applications` and `/Applications` **before** the extension directory, so a
+binary left by the old loose layout cannot shadow the installed app.
+
 ## Layout: read this before touching frames
 
 - `OverlayContainerView` is **not flipped**: `y` grows upward, so `y = 0` is the

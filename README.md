@@ -259,17 +259,17 @@ first if the tab belongs to another one). Nothing is posted while the window is
 visible, and hiding does not lose anything — the notification is only a way
 back.
 
-The first notification asks macOS for permission for **pi-overlay-native**. Allow it
+The first notification asks macOS for permission for **Pi Overlay**. Allow it
 once; if the prompt was dismissed, enable it later under **System Settings →
-Notifications → pi-overlay-native**.
+Notifications → Pi Overlay**.
 
 Notifications are posted by a small helper app, `PiOverlayNotifier.app`
 (`notifier.swift`), because a process spawned by the pi extension is not
-allowed to use UserNotifications itself. `make install-notifier` puts it in
-`~/Applications` and registers it with LaunchServices; the overlay looks for it
-there (then next to its own binary, then in `$PI_OVERLAY_NOTIFIER`). Without the
-helper, hiding still works — only the notification is skipped, and the debug log
-says so.
+allowed to use UserNotifications itself. A release install nests it in
+`PiOverlay.app/Contents/Resources`; the overlay also looks in `~/Applications`,
+next to its own binary, and at `$PI_OVERLAY_NOTIFIER`. `make install-notifier`
+still exists for a bare dev build. Without the helper, hiding still works —
+only the notification is skipped, and the debug log says so.
 
 ## Voice input
 
@@ -296,8 +296,9 @@ On-device recognition is used when the installed speech recognizer supports it.
 
 ## Install from a release
 
-No Xcode needed: the release tarball carries a universal (`arm64` + `x86_64`)
-binary, the extension, `markdown-it.min.js` and the notifier app.
+No Xcode needed. The release ships `PiOverlay.app`, a universal (`arm64` +
+`x86_64`) bundle that carries the binary, the extension, `markdown-it.min.js`
+and the notifier helper inside `Contents/Resources`.
 
 ### One-liner
 
@@ -306,19 +307,21 @@ curl -fsSL https://raw.githubusercontent.com/abmateen/pi-overlay-native/main/ins
 ```
 
 That fetches the latest release, verifies the tarball's SHA256 against the
-release's `SHA256SUMS`, and installs it. To pin a version (recommended in
-scripts, and what the tag-pinned URL gives you):
+release's `SHA256SUMS`, installs the app, and links pi's extension to it. To
+pin a version (recommended in scripts, and what the tag-pinned URL gives you):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/abmateen/pi-overlay-native/v1.0.0/install.sh \
   | sh -s -- --version 1.0.0
 ```
 
-Options: `--dir PATH` (extension directory, default
-`~/.pi/agent/extensions/tty-overlay`; also `PI_OVERLAY_EXT_DIR`),
-`--no-notifier`, `--dry-run`, `--uninstall`, `--keep-notifier`, `--help`.
-`PI_OVERLAY_ASSET_BASE` points the download at a mirror or an air-gapped copy
-of the release instead of GitHub Releases.
+Options: `--install-extension` (only link pi's extension, for an app that is
+already installed), `--apps-dir PATH` (default `/Applications` when writable,
+else `~/Applications`; also `PI_OVERLAY_APPS_DIR`), `--dir PATH` (extension
+directory, default `~/.pi/agent/extensions/tty-overlay`; also
+`PI_OVERLAY_EXT_DIR`), `--no-notifier`, `--dry-run`, `--uninstall`,
+`--keep-notifier`, `--help`. `PI_OVERLAY_ASSET_BASE` points the download at a
+mirror or an air-gapped copy of the release instead of GitHub Releases.
 
 ### From an unpacked tarball
 
@@ -328,25 +331,31 @@ cd pi-overlay-native-<version>-macos-universal
 ./install.sh
 ```
 
-The same script runs in both modes; from a directory holding a built binary it
-installs those files and skips the download.
+The same script runs in both modes; from a directory holding the built app it
+installs that copy and skips the download.
 
 ### What it installs
 
-`install.sh` copies the binary, `markdown-it.min.js` and the extension into
-`~/.pi/agent/extensions/tty-overlay` (as `index.ts`), removes legacy binary
-names left by older installs, installs `PiOverlayNotifier.app` into
-`~/Applications`, and clears the quarantine flag from the downloaded binary.
-The last point matters: pi spawns the overlay itself, so a Gatekeeper prompt
-could never be answered — a quarantined binary would just fail to launch.
+Two separate places:
+
+- **The app** goes into `/Applications` (or `~/Applications`), with the
+  extension, renderer and notifier helper inside the bundle.
+- **The pi extension** is only a symlink:
+  `~/.pi/agent/extensions/tty-overlay/index.ts` →
+  `…/PiOverlay.app/Contents/Resources/extension.ts`. Updating the app updates
+  the extension; the extension directory never holds a second binary.
+
+`install.sh --install-extension` does only the second step. The installer also
+clears the quarantine flag from the downloaded app, because pi spawns the
+binary itself and a Gatekeeper prompt could never be answered.
 
 Then restart pi (or `/reload`) and run `/overlay` in the terminal you want to
 type into. In tty mode the overlay opens as the compact capsule; `/overlay`
 again stops it.
 
-`./install.sh --uninstall` removes the installed files and (unless
-`--keep-notifier`) the notifier app, and leaves `~/.config/pi-overlay`
-(profiles) alone.
+`./install.sh --uninstall` removes the app and the extension link (and, unless
+`--keep-notifier`, a legacy `~/Applications/PiOverlayNotifier.app`) and leaves
+`~/.config/pi-overlay` (profiles) alone.
 
 Releases are **signed with a Developer ID and notarized when the repository has
 `DEVELOPER_ID`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` secrets**
@@ -357,36 +366,25 @@ tarball came from a browser with quarantine already applied.
 ## Build
 
 ```bash
-make
+make                # bare binary: pi-overlay-native
+make app            # build/PiOverlay.app (binary + extension + renderer + notifier)
+make install-app    # copy the app into /Applications (or ~/Applications)
 ```
 
-This produces:
+The bare binary is handy while editing Swift; the app bundle is the installed
+shape. `make install-app APPS_DIR=/tmp/apps` puts it somewhere else.
 
-```text
-pi-overlay-native
-```
-
-For the release artefacts (universal binary, notifier, `.tar.gz` +
+For the release artefacts (universal `PiOverlay.app`, `.tar.gz` +
 `SHA256SUMS` in `build/`):
 
 ```bash
 make dist VERSION=1.0.0
 ```
 
-Notifications need the helper app, which has to live in a stable location for
-macOS to let it ask for permission:
-
-```bash
-make install-notifier    # builds PiOverlayNotifier.app and installs it in ~/Applications
-```
-
-The Markdown response panel also needs:
-
-```text
-markdown-it.min.js
-```
-
-Keep it next to `pi-overlay-native`.
+The app carries `markdown-it.min.js`, `extension.ts` and the notifier helper in
+`Contents/Resources`; a bare build expects the renderer and helper next to
+`pi-overlay-native` (`make install-notifier` installs the helper into
+`~/Applications` for that case).
 
 ## Run manually
 
@@ -395,6 +393,7 @@ From a terminal:
 ```bash
 ./run_overlay.sh        # tty mode, targeting the current terminal
 ./pi-overlay-native    # self mode, launches its own pi session
+open build/PiOverlay.app  # the app bundle, self mode
 ```
 
 `run_overlay.sh` uses the current TTY and starts the overlay in `tty` mode.
@@ -407,21 +406,30 @@ Load it directly:
 pi --extension /absolute/path/to/pi-overlay-native/extension.ts
 ```
 
-Or install it as a user extension. This symlinks the extension and the binary
-into pi's extension directory, so a later `make` is picked up immediately:
+Or install the pi extension. The app provides the binary; this target only
+links the extension into pi's extension directory:
 
 ```bash
-make install-extension
+make install-app        # once: build and copy PiOverlay.app into Applications
+make install-extension  # link ~/.pi/agent/extensions/tty-overlay/index.ts
 ```
 
-It creates `~/.pi/agent/extensions/tty-overlay/index.ts` and
-`pi-overlay-native` as links to this checkout. Prefer it over copying: a copied
-directory keeps spawning the binary from the day it was copied, which is how a
-tty overlay ends up running without newer controls such as compact mode.
+It creates `~/.pi/agent/extensions/tty-overlay/index.ts` as a link to this
+checkout. `extension.ts` resolves the binary from
+`PiOverlay.app/Contents/MacOS/pi-overlay-native` in `~/Applications` or
+`/Applications`. Prefer the link over copying: a copied extension keeps
+spawning the binary from the day it was copied, which is how a tty overlay ends
+up running without newer controls such as compact mode.
 
-To install by hand instead, copy `pi-overlay-native` and `markdown-it.min.js`
-next to `index.ts` and re-copy the binary after every rebuild. If the extension
-lives away from the binary, point it there once:
+The installed app can also write that link itself (useful after dragging it
+into Applications):
+
+```bash
+/Applications/PiOverlay.app/Contents/MacOS/pi-overlay-native --install-extension
+```
+
+To use a binary that is not in Applications, for example the bare
+`./pi-overlay-native` you just built, point the extension at it:
 
 ```bash
 export PI_OVERLAY_BIN=/absolute/path/to/pi-overlay-native

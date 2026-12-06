@@ -1,46 +1,65 @@
 #!/bin/sh
-# Installs pi-overlay-native, or bootstraps it from a GitHub release.
+# Installs PiOverlay.app and/or pi's extension, or bootstraps them from a
+# GitHub release.
 #
-#   # from an unpacked release tarball (uses the files next to this script)
+#   # from an unpacked release tarball
 #   ./install.sh
 #
-#   # one-liner: latest release, checksum-verified, then installed
+#   # one-liner: latest release, checksum-verified, app + extension installed
 #   curl -fsSL https://raw.githubusercontent.com/abmateen/pi-overlay-native/main/install.sh | sh
 #
 #   # pinned to a tag (recommended for scripts)
-#   curl -fsSL https://raw.githubusercontent.com/abmateen/pi-overlay-native/v1.0.0/install.sh \
-#     | sh -s -- --version 1.0.0
+#   curl -fsSL https://raw.githubusercontent.com/abmateen/pi-overlay-native/v1.2.0/install.sh \
+#     | sh -s -- --version 1.2.0
 #
-#   # remove it again
+#   # the app is already in Applications: only wire up pi's extension
+#   ./install.sh --install-extension
+#
+#   # remove both again
 #   ./install.sh --uninstall
 #
-# The script is dual-mode: run from a directory that holds the built binary it
-# installs those files; run through a pipe it downloads the release tarball,
-# checks it against the release's SHA256SUMS, and installs the extracted copy.
+# The app goes into /Applications when the user can write there, otherwise into
+# ~/Applications. The extension is a symlink in pi's extension directory that
+# points at the app's Resources/extension.ts, so app updates move the extension
+# with it and the extension directory holds no binary.
+#
+# The script is dual-mode: run from a directory that holds the app it installs
+# that copy; run through a pipe it downloads the release tarball, checks it
+# against the release's SHA256SUMS, and installs the extracted app.
 set -eu
 
 REPO=${PI_OVERLAY_REPO:-abmateen/pi-overlay-native}
 BIN=pi-overlay-native
+APP=PiOverlay.app
+NOTIFIER=PiOverlayNotifier.app
 LEGACY="pi-oui pi-overlay tty_overlay_native"
 DEFAULT_DEST=$HOME/.pi/agent/extensions/tty-overlay
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 VERSION=${PI_OVERLAY_VERSION:-}
 DEST=${PI_OVERLAY_EXT_DIR:-$DEFAULT_DEST}
+APPS_DIR=${PI_OVERLAY_APPS_DIR:-}
 UNINSTALL=0
 DRY_RUN=0
 NO_NOTIFIER=${PI_OVERLAY_NO_NOTIFIER:-0}
 KEEP_NOTIFIER=0
+EXTENSION_ONLY=0
 
 usage() {
     cat <<'EOF'
 usage: install.sh [options]
 
   --version X.Y.Z     release to download (default: latest; env PI_OVERLAY_VERSION)
-  --dir PATH          extension directory (default ~/.pi/agent/extensions/tty-overlay;
+  --install-extension only install pi's extension, using an app that is
+                      already in Applications
+  --apps-dir PATH     where PiOverlay.app goes (default /Applications when
+                      writable, else ~/Applications; env PI_OVERLAY_APPS_DIR)
+  --dir PATH          pi extension directory
+                      (default ~/.pi/agent/extensions/tty-overlay;
                       env PI_OVERLAY_EXT_DIR)
-  --no-notifier       do not install PiOverlayNotifier.app
-  --keep-notifier     with --uninstall: keep ~/Applications/PiOverlayNotifier.app
-  --uninstall         remove the installed payload
+  --no-notifier       remove the notification helper from the installed app
+  --keep-notifier     with --uninstall: leave ~/Applications/PiOverlayNotifier.app
+  --uninstall         remove the app, the extension files and the legacy helper
   --dry-run           print what would happen, change nothing
   -h, --help          this text
 
@@ -63,17 +82,19 @@ run() {
 
 while [ $# -gt 0 ]; do
     case $1 in
-        --version|--dir)
+        --version|--dir|--apps-dir)
             [ $# -ge 2 ] || die "$1 needs a value"
-            if [ "$1" = "--version" ]; then
-                VERSION=$2
-            else
-                DEST=$2
-            fi
+            case $1 in
+                --version) VERSION=$2 ;;
+                --dir) DEST=$2 ;;
+                --apps-dir) APPS_DIR=$2 ;;
+            esac
             shift 2
             ;;
         --version=*) VERSION=${1#*=}; shift ;;
         --dir=*) DEST=${1#*=}; shift ;;
+        --apps-dir=*) APPS_DIR=${1#*=}; shift ;;
+        --install-extension) EXTENSION_ONLY=1; shift ;;
         --no-notifier) NO_NOTIFIER=1; shift ;;
         --keep-notifier) KEEP_NOTIFIER=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
@@ -92,21 +113,36 @@ case $DEST in
     "~") DEST=$HOME ;;
     "~/"*) DEST=$HOME/${DEST#~/} ;;
 esac
+case $APPS_DIR in
+    "~") APPS_DIR=$HOME ;;
+    "~/"*) APPS_DIR=$HOME/${APPS_DIR#~/} ;;
+esac
+
+if [ -z "$APPS_DIR" ]; then
+    if [ -w /Applications ]; then
+        APPS_DIR=/Applications
+    else
+        APPS_DIR=$HOME/Applications
+    fi
+fi
 
 # A payload directory is used only when this script is a real file sitting next
-# to a built binary. Piped in, $0 is the shell, so the release is downloaded.
+# to a built app (or, for an old tarball, next to the loose binary). Piped in,
+# $0 is the shell, so the release is downloaded.
 PAYLOAD=
 if [ -f "$0" ]; then
     case $0 in
         */*) SELF_DIR=$(cd "$(dirname "$0")" && pwd) ;;
         *) SELF_DIR=$(pwd) ;;
     esac
-    if [ -f "$SELF_DIR/$BIN" ]; then
+    if [ -d "$SELF_DIR/$APP" ]; then
+        PAYLOAD=$SELF_DIR
+    elif [ -d "$SELF_DIR/build/$APP" ]; then
+        PAYLOAD=$SELF_DIR/build
+    elif [ -f "$SELF_DIR/$BIN" ]; then
         PAYLOAD=$SELF_DIR
     fi
 fi
-
-notifier_dir() { printf '%s\n' "$HOME/Applications/PiOverlayNotifier.app"; }
 
 check_pi() {
     if command -v pi >/dev/null 2>&1; then
@@ -119,37 +155,68 @@ check_pi() {
     say "         install pi or point PI_OVERLAY_PI at the binary."
 }
 
-install_notifier() {
-    src=$1
-    if [ "$NO_NOTIFIER" -eq 1 ]; then
-        say "notifications: skipped (--no-notifier)"
-        return 0
-    fi
-    if [ ! -d "$src/PiOverlayNotifier.app" ]; then
-        say "notifications: skipped (no PiOverlayNotifier.app in this payload)"
-        return 0
-    fi
-    app=$(notifier_dir)
-    run mkdir -p "$HOME/Applications"
-    run rm -rf "$app"
-    run cp -R "$src/PiOverlayNotifier.app" "$HOME/Applications/"
-    if [ "$DRY_RUN" -eq 0 ]; then
-        # macOS only lets a real bundle post notifications, and a bundle that
-        # came from a browser download is quarantined.
-        xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
-        LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-        [ -x "$LSREGISTER" ] && "$LSREGISTER" -f "$app" >/dev/null 2>&1 || true
-    fi
-    say "notifications: installed $app"
+installed_app() {
+    for root in "$APPS_DIR" "$HOME/Applications" /Applications; do
+        if [ -d "$root/$APP/Contents/Resources" ]; then
+            printf '%s\n' "$root/$APP"
+            return 0
+        fi
+    done
+    return 1
 }
 
-install_payload() {
+install_app() {
+    src=$1
+    say "app: $APPS_DIR/$APP"
+    run mkdir -p "$APPS_DIR"
+    run rm -rf "$APPS_DIR/$APP"
+    run cp -R "$src/$APP" "$APPS_DIR/"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        # pi spawns the binary itself, so a Gatekeeper prompt could never be
+        # answered: drop the quarantine flag from a downloaded bundle.
+        xattr -dr com.apple.quarantine "$APPS_DIR/$APP" 2>/dev/null || true
+        [ -x "$LSREGISTER" ] && "$LSREGISTER" -f "$APPS_DIR/$APP" >/dev/null 2>&1 || true
+        if [ -d "$APPS_DIR/$APP/Contents/Resources/$NOTIFIER" ] && [ -x "$LSREGISTER" ]; then
+            "$LSREGISTER" -f "$APPS_DIR/$APP/Contents/Resources/$NOTIFIER" >/dev/null 2>&1 || true
+        fi
+        if [ "$NO_NOTIFIER" -eq 1 ]; then
+            rm -rf "$APPS_DIR/$APP/Contents/Resources/$NOTIFIER"
+            say "notifications: disabled (--no-notifier)"
+        fi
+    elif [ "$NO_NOTIFIER" -eq 1 ]; then
+        say "would: remove Contents/Resources/$NOTIFIER from the installed app"
+    fi
+}
+
+install_extension() {
+    app=
+    if [ "$DRY_RUN" -eq 1 ]; then
+        app="$APPS_DIR/$APP"
+    else
+        app=$(installed_app) \
+            || die "no $APP found; install it first (run install.sh without --install-extension)"
+    fi
+    source=$app/Contents/Resources/extension.ts
+    if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$source" ]; then
+        die "$app does not contain Contents/Resources/extension.ts"
+    fi
+
+    say "extension: $DEST/index.ts"
+    run mkdir -p "$DEST"
+    # The symlink points into the app bundle, so updating the app updates the
+    # extension too; the extension directory never holds a second binary.
+    run ln -sf "$source" "$DEST/index.ts"
+}
+
+# The 1.0.0 tarball (and anything that still has the loose layout) keeps
+# working: binary, renderer and extension all copied into the extension dir.
+install_legacy_payload() {
     src=$1
     for file in "$BIN" markdown-it.min.js extension.ts; do
         [ -f "$src/$file" ] || die "missing $file in $src"
     done
 
-    say "install: $DEST"
+    say "install (legacy layout): $DEST"
     run mkdir -p "$DEST"
     run install -m 755 "$src/$BIN" "$DEST/$BIN"
     run install -m 644 "$src/markdown-it.min.js" "$DEST/markdown-it.min.js"
@@ -159,27 +226,40 @@ install_payload() {
             run rm -f "$DEST/$name"
         fi
     done
-    # pi spawns the overlay itself, so there is no window in which a Gatekeeper
-    # prompt could be answered: a quarantined binary would just fail to launch.
     run xattr -d com.apple.quarantine "$DEST/$BIN" 2>/dev/null || true
 
-    install_notifier "$src"
-    check_pi
-    if [ "$DRY_RUN" -eq 1 ]; then
-        say "dry run: would install into $DEST"
+    if [ "$NO_NOTIFIER" -eq 1 ]; then
+        say "notifications: skipped (--no-notifier)"
+    elif [ -d "$src/$NOTIFIER" ]; then
+        app_helper="$HOME/Applications/$NOTIFIER"
+        run mkdir -p "$HOME/Applications"
+        run rm -rf "$app_helper"
+        run cp -R "$src/$NOTIFIER" "$HOME/Applications/"
+        if [ "$DRY_RUN" -eq 0 ]; then
+            xattr -dr com.apple.quarantine "$app_helper" 2>/dev/null || true
+            [ -x "$LSREGISTER" ] && "$LSREGISTER" -f "$app_helper" >/dev/null 2>&1 || true
+        fi
+        say "notifications: installed $app_helper"
     else
-        say "installed into $DEST"
-        say "next: restart pi (or /reload), then run /overlay"
+        say "notifications: skipped (no $NOTIFIER in this payload)"
     fi
 }
 
 uninstall_payload() {
     if [ "$DRY_RUN" -eq 1 ]; then
-        say "dry run: would uninstall from $DEST"
+        say "dry run: would uninstall $APP and the extension in $DEST"
     else
-        say "uninstall: $DEST"
+        say "uninstall: $APPS_DIR/$APP"
     fi
-    for name in "$BIN" index.ts markdown-it.min.js $LEGACY; do
+    if [ -d "$APPS_DIR/$APP" ]; then
+        run rm -rf "$APPS_DIR/$APP"
+    fi
+    if [ "$APPS_DIR" != "$HOME/Applications" ] && [ -d "$HOME/Applications/$APP" ]; then
+        run rm -rf "$HOME/Applications/$APP"
+    fi
+
+    say "uninstall: $DEST"
+    for name in index.ts "$BIN" markdown-it.min.js $LEGACY; do
         if [ -e "$DEST/$name" ] || [ -L "$DEST/$name" ]; then
             run rm -f "$DEST/$name"
         fi
@@ -188,12 +268,14 @@ uninstall_payload() {
     run rmdir "$DEST" 2>/dev/null || true
 
     if [ "$KEEP_NOTIFIER" -eq 1 ]; then
-        say "notifications: kept $(notifier_dir) (--keep-notifier)"
+        say "notifications: kept $HOME/Applications/$NOTIFIER (--keep-notifier)"
     else
-        app=$(notifier_dir)
-        if [ -d "$app" ]; then
-            run rm -rf "$app"
-            say "removed $app"
+        helper="$HOME/Applications/$NOTIFIER"
+        if [ -d "$helper" ]; then
+            run rm -rf "$helper"
+            if [ "$DRY_RUN" -eq 0 ]; then
+                say "removed $helper"
+            fi
         fi
     fi
     say "kept ~/.config/pi-overlay (profiles are not touched)"
@@ -243,6 +325,33 @@ verify_checksum() {
     say "verified: sha256 $actual"
 }
 
+install_from_payload() {
+    src=$1
+
+    if [ "$EXTENSION_ONLY" -eq 0 ]; then
+        if [ -d "$src/$APP" ]; then
+            install_app "$src"
+        else
+            install_legacy_payload "$src"
+            check_pi
+            if [ "$DRY_RUN" -eq 1 ]; then
+                say "dry run: no changes made"
+            else
+                say "next: restart pi (or /reload), then run /overlay"
+            fi
+            return 0
+        fi
+    fi
+
+    install_extension
+    check_pi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "dry run: no changes made"
+    else
+        say "next: restart pi (or /reload), then run /overlay"
+    fi
+}
+
 download_payload() {
     command -v curl >/dev/null 2>&1 || die "curl is required to download a release"
 
@@ -257,7 +366,11 @@ download_payload() {
     if [ "$DRY_RUN" -eq 1 ]; then
         say "would: download $base/$asset"
         say "would: download $base/SHA256SUMS"
-        say "would: verify SHA256 and install into $DEST"
+        if [ "$EXTENSION_ONLY" -eq 1 ]; then
+            say "would: verify SHA256 and link the extension in $DEST"
+        else
+            say "would: verify SHA256 and install into $APPS_DIR and $DEST"
+        fi
         check_pi
         return 0
     fi
@@ -280,14 +393,14 @@ download_payload() {
 
     verify_checksum "$tmp/$asset" "$tmp/SHA256SUMS" "$asset"
     tar xzf "$tmp/$asset" -C "$tmp" || die "could not extract $asset"
-    [ -f "$tmp/$name/$BIN" ] || die "release archive does not contain $name/$BIN"
-    install_payload "$tmp/$name"
+    [ -d "$tmp/$name" ] || die "release archive does not contain $name/"
+    install_from_payload "$tmp/$name"
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
     uninstall_payload
 elif [ -n "$PAYLOAD" ]; then
-    install_payload "$PAYLOAD"
+    install_from_payload "$PAYLOAD"
 else
     download_payload
 fi
