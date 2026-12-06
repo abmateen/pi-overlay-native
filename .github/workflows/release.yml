@@ -82,6 +82,12 @@ jobs:
       - name: Publish
         uses: softprops/action-gh-release@v2
         with:
+          # Without an explicit tag a workflow_dispatch run would publish against
+          # the branch ref (a "main" tag). Tag-triggered runs derive the same
+          # name from VERSION, so both entry points publish v<version>.
+          tag_name: v${{ env.VERSION }}
+          name: v${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
           files: |
             build/*.tar.gz
             build/SHA256SUMS
