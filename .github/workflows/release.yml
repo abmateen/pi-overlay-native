@@ -15,8 +15,10 @@ permissions:
 
 jobs:
   release:
-    # macos-14 is arm64; the universal target cross-compiles the x86_64 slice.
-    runs-on: macos-14
+    # macos-latest is arm64 today; the universal target cross-compiles the
+    # x86_64 slice. Do not pin an image tag: retired images (macos-14) make the
+    # job die in provisioning with "configuration ... is not supported".
+    runs-on: macos-latest
     env:
       # Signing is opt-in: without a Developer ID secret the artefacts are
       # ad-hoc signed and the release still publishes (see README caveat).
