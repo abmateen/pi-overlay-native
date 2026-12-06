@@ -130,6 +130,12 @@ cheapest way to see what actually arrived.
   test harness in the same file cannot call them without changing the access level.
 - **JSON numbers are `NSNumber`.** `value as? Int` fails on `14.2`. Use `intValue()`
   / `doubleValue()` in the controller instead of casting.
+- **RPC commands are concurrent, not serial.** `rpc-mode` runs each stdin line
+  through `void handleInputLine(...)`, so a `get_state` written right after
+  `set_model` can be answered *before* the switch applies and reports the old
+  model/window. Trust the `set_model` reply (it carries the applied model) and
+  re-read state from its handler — do not assume the get_state that follows is
+  authoritative.
 - **pi can return nulls.** `contextUsage.tokens` and `percent` are null right after
   compaction, and `contextUsage` is absent when no model is selected. Render `—`
   rather than assuming a number.

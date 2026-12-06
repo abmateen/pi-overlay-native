@@ -6780,6 +6780,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                         rebuildModelMenu()
                         rebuildThinkingMenu()
                         rebuildSessionMenu()
+                        // The state reply can carry a different model (a resumed
+                        // session, or the default model of a fresh one), so the
+                        // footer's window has to be redrawn with it.
+                        updateFooter()
                     }
                     if tab.reloadPending {
                         tab.reloadPending = false
@@ -6822,6 +6826,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                         tab.queries = []
                         tab.selectedQueryID = nil
                         tab.status = .idle
+                        // Same rule as new_session: the usage of the conversation
+                        // just left must not show up under the resumed one.
+                        tab.contextTokens = nil
+                        tab.tokensPerSecond = nil
+                        tab.responseStartedAt = nil
+                        tab.streamedChars = 0
+                        tab.estimatedTokensPerSecond = nil
                         session.requestState()
                         session.requestLastAssistantText()
                         session.requestEntries()
@@ -6874,15 +6885,31 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                         tab.pendingSessionName = nil
                         tab.reloadPending = false
                         tab.sessionFile = nil
+                        // The footer numbers belong to the conversation just left:
+                        // pi reports no usage for the new session until its first
+                        // assistant reply, so a stale count would otherwise sit in
+                        // the meter looking like the new session inherited it.
+                        tab.contextTokens = nil
+                        tab.tokensPerSecond = nil
+                        tab.responseStartedAt = nil
+                        tab.streamedChars = 0
+                        tab.estimatedTokensPerSecond = nil
                         // pi starts a new session from the settings default model; the
                         // selection made in the conversation just left is not carried
-                        // over. Re-apply it before the state refresh so the serial RPC
-                        // loop applies it before the get_state reply is built and the
-                        // menu and tab state reflect the session's actual model.
+                        // over. Re-apply it, and take the window from the model we are
+                        // re-applying: pi handles RPC lines concurrently, so the
+                        // get_state sent below can be answered while the switch is still
+                        // in flight and would otherwise report the default model.
                         if let model = tab.currentModel,
                            let provider = model["provider"] as? String,
                            let modelId = model["id"] as? String {
                             session.setModel(provider: provider, modelId: modelId)
+                            // The re-applied model is the one the session will run,
+                            // so its window is the right number to show while the
+                            // switch is in flight (the `set_model` reply confirms).
+                            if let window = intValue(model["contextWindow"]), window > 0 {
+                                tab.contextWindow = window
+                            }
                         }
                         session.requestState()
                         session.requestLastAssistantText()
@@ -6901,6 +6928,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                             statusLabel.textColor = .systemGreen
                             keyTape.agentStatus = .idle
                             renderMarkdown()
+                            updateFooter()
                             layoutViews()
                             rebuildSessionMenu()
                         }
@@ -7031,8 +7059,21 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 case "set_model":
                     if let model = data {
                         tab.currentModel = model
+                        // The reply carries the model that is now applied, which is the
+                        // last word on the window: a `get_state` sent right after
+                        // `set_model` can be answered while the switch is still in
+                        // flight and reports the previous model's window.
+                        if let window = intValue(model["contextWindow"]), window > 0 {
+                            tab.contextWindow = window
+                        }
+                        // The reply also marks the end of the race, so re-read what
+                        // depends on the applied model: pi clamps the thinking level
+                        // and its supported list is per model.
+                        session.requestState()
+                        session.requestThinkingLevels()
                         if isActive {
                             rebuildModelMenu()
+                            updateFooter()
                             statusLabel.stringValue = "READY"
                             statusLabel.textColor = .systemGreen
                         }
