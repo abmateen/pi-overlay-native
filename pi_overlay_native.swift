@@ -8470,8 +8470,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             statusLabel.textColor = .systemRed
             return
         }
-        guard !session.isStreaming else {
-            statusLabel.stringValue = "BUSY — CANNOT START NEW SESSION"
+        guard !session.isStreaming, !tab.isCompacting else {
+            statusLabel.stringValue = tab.isCompacting
+                ? "COMPACTING — CANNOT START NEW SESSION"
+                : "BUSY — CANNOT START NEW SESSION"
             statusLabel.textColor = .systemOrange
             return
         }
@@ -8490,8 +8492,12 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         guard path != tab.sessionFile else { return }
 
-        guard !session.isStreaming else {
-            statusLabel.stringValue = "BUSY — CANNOT SWITCH"
+        // `switch_session` is an in-process RPC command, but pi aborts an in-flight
+        // turn or compaction to take it, so both are refused here like `/reload`.
+        guard !session.isStreaming, !tab.isCompacting else {
+            statusLabel.stringValue = tab.isCompacting
+                ? "COMPACTING — CANNOT SWITCH"
+                : "BUSY — CANNOT SWITCH"
             statusLabel.textColor = .systemOrange
             return
         }
