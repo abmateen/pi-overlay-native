@@ -33,6 +33,20 @@ signal(SIGTTOU, SIG_IGN)
 signal(SIGTTIN, SIG_IGN)
 signal(SIGPIPE, SIG_IGN)
 
+/// Canonical filesystem paths, matching Node's `realpathSync`, which is what pi uses
+/// to key its trust store and session directories.
+///
+/// Foundation's `resolvingSymlinksInPath()` is *not* enough: it leaves the
+/// `/tmp` → `/private/tmp` and `/var` → `/private/var` symlinks alone, so a project
+/// under `/tmp` would be keyed differently from the same project as pi sees it.
+enum PiPaths {
+    static func canonical(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Theme
 // ---------------------------------------------------------------------------
@@ -573,6 +587,7 @@ struct PiCommand: Equatable {
     enum Action: Equatable {
         case setSessionName
         case reloadPi
+        case trustProject
         case compactSession
     }
 
@@ -629,6 +644,13 @@ struct PiCommand: Equatable {
         description: "Restart the pi RPC process and reload extensions/skills",
         source: "builtin",
         action: .reloadPi
+    )
+
+    static let trust = PiCommand(
+        name: "trust",
+        description: "Trust this folder and load its .pi settings, extensions and MCP servers",
+        source: "builtin",
+        action: .trustProject
     )
 
     static let compact = PiCommand(
@@ -1767,10 +1789,141 @@ struct ProfileTab {
     let session: String?
 }
 
-/// A Chrome-style profile: a named, ordered set of tabs.
+/// Chat-account configuration carried by a profile. A profile with one of
+/// these is an IM profile: it still owns tabs and is switched exactly like any
+/// other profile, but it also knows which CLI and account its message bridge
+/// should use.
+struct ImAccount {
+    var provider: String = "lark"
+    var cliPath: String = ""
+    var userID: String = ""
+    var userLabel: String = ""
+    var appID: String = ""
+    var appName: String = ""
+    /// Shell command whose stdout is newline-delimited JSON events. Stored so a
+    /// profile keeps a fixed source instead of re-deriving one per launch; when
+    /// empty, `resolvedEventCommand` supplies the provider default.
+    var eventCommand: String = ""
+    /// Extra event keys watched next to the message command, separated by commas
+    /// or spaces. `watch = none` disables them; empty means the provider default.
+    /// Lark's `event consume` subscribes to one key per process, so each key here
+    /// becomes its own child.
+    var watchKeys: String = ""
+    /// Where a chat that the bot is added to gets its folder. Empty means "next to
+    /// the profile's first tab", so groups land in the same workspace.
+    var rootPath: String = ""
+    /// How many threads one ⟳ press creates (`sync = 5`). Threads come newest
+    /// first, so pressing again walks further back in chunks of this size instead
+    /// of flooding the session list with a channel's whole history.
+    var syncLimit: String = ""
+
+    /// Key that turns a newly joined chat into a tab.
+    static let groupWatchKey = "im.chat.member.bot.added_v1"
+
+    /// Threads created by one ⟳ press unless `sync = n` says otherwise.
+    static let defaultSyncThreads = 5
+
+    var syncThreadsPerPress: Int {
+        guard let value = Int(syncLimit.trimmingCharacters(in: .whitespaces)), value > 0 else {
+            return Self.defaultSyncThreads
+        }
+        // An upper bound keeps a typo (`sync = 9999`) from trying to create a
+        // channel's entire history in one press.
+        return min(value, 200)
+    }
+
+    /// `event = none` turns the streamer off for a profile that would otherwise
+    /// inherit the provider default — an escape hatch for a user who already runs
+    /// a consumer elsewhere and does not want a second subscription.
+    var isEventStreamDisabled: Bool {
+        let explicit = eventCommand
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return explicit == "none" || explicit == "off" || explicit == "-"
+    }
+
+    /// Event keys subscribed to in addition to `resolvedEventCommand`.
+    var watchEventKeys: [String] {
+        let raw = watchKeys.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "none" || raw == "off" || raw == "-" { return [] }
+        let keys = watchKeys
+            .split(whereSeparator: { $0 == "," || $0.isWhitespace })
+            .map(String.init)
+        return keys.isEmpty ? [Self.groupWatchKey] : keys
+    }
+
+    /// The command the streamer actually runs. Lark's `event consume` connects to
+    /// the local event-bus daemon (starting it if needed) and prints one JSON
+    /// object per line, so it is a long-lived subscriber, not a poll loop.
+    var resolvedEventCommand: String {
+        let explicit = eventCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isEventStreamDisabled { return "" }
+        if !explicit.isEmpty { return explicit }
+
+        guard provider.lowercased() == "lark" else { return "" }
+        return eventConsumeCommand(for: "im.message.receive_v1")
+    }
+
+    /// Every child the watchdog runs: the message command plus one per watched
+    /// key. A key already covered by the configured command is skipped, otherwise
+    /// two consumers of the same key would report every event twice.
+    var resolvedEventCommands: [String] {
+        let primary = resolvedEventCommand
+        var commands = primary.isEmpty ? [] : [primary]
+        guard !isEventStreamDisabled, provider.lowercased() == "lark" else {
+            return commands
+        }
+        for key in watchEventKeys where !primary.contains(key) {
+            commands.append(eventConsumeCommand(for: key))
+        }
+        return commands
+    }
+
+    private func eventConsumeCommand(for key: String) -> String {
+        let cli = cliPath.isEmpty ? "lark-cli" : cliPath
+        var parts = [PiLauncher.shellQuote(cli), "event", "consume", key]
+        // Every IM event key is bot-scoped (`event list` shows `bot` for
+        // im.message.receive_v1 and the chat-membership keys), and `lark-cli`
+        // defaults to the signed-in *user* identity, which it then rejects with
+        // "this command only supports: bot". A bot that is not in the chat sees
+        // nothing, so this is the identity that matches the subscription.
+        parts.append(contentsOf: ["--as", "bot"])
+        // `--profile` is a global flag: appending it keeps the event key next to
+        // `consume`, where `lark-cli` expects it.
+        if !appName.isEmpty {
+            parts.append(contentsOf: ["--profile", PiLauncher.shellQuote(appName)])
+        }
+        return parts.joined(separator: " ")
+    }
+
+    var providerDisplayName: String {
+        switch provider.lowercased() {
+        case "lark": return "Lark"
+        case "slack": return "Slack"
+        default:
+            return provider.isEmpty
+                ? "IM"
+                : provider.prefix(1).uppercased() + provider.dropFirst()
+        }
+    }
+
+    var accountDescription: String {
+        var parts: [String] = []
+        if !appName.isEmpty { parts.append(appName) }
+        if !userLabel.isEmpty { parts.append(userLabel) }
+        if !userID.isEmpty { parts.append(userID) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// A Chrome-style profile: a named, ordered set of tabs. `im` is nil for a
+/// workspace profile and non-nil for an IM profile.
 struct OverlayProfile {
     var name: String
     var tabs: [ProfileTab]
+    var im: ImAccount? = nil
+
+    var isIm: Bool { im != nil }
 }
 
 /// Stores named profiles in `~/.config/pi-overlay/profiles.conf`, next to the
@@ -1783,6 +1936,20 @@ struct OverlayProfile {
 ///     [daily]
 ///     * /Users/me/code/project-a	/Users/me/.pi/.../session.jsonl
 ///       /Users/me/code/project-b
+///
+///     [Lark · jr · Abdul Mateen]
+///     provider = lark
+///     cli = /opt/homebrew/bin/lark-cli
+///     user = Abdul Mateen
+///     event = lark-cli event consume im.message.receive_v1 --profile jr
+///     watch = im.chat.member.bot.added_v1
+///     root = ~/Work/Glints/Lark
+///     * /Users/me/code/lark-work
+///
+/// The optional IM keys make a profile an IM profile; its tabs are parsed from
+/// the same lines as every other profile. `event` is the shell command the
+/// profile's event streamer runs when the profile is first selected, `watch`
+/// lists extra event keys and `root` is where a newly joined chat gets a folder.
 final class ProfileStore {
     static let defaultName = "default"
 
@@ -1800,7 +1967,19 @@ final class ProfileStore {
             url = URL(fileURLWithPath: (override as NSString).expandingTildeInPath)
             return
         }
+        // A preview run seeds fake tabs and profiles (see `renderPreview`). Give it
+        // a scratch file so no render can reach the real profiles.
+        if Self.isPreviewRun {
+            url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("pi-overlay-preview-profiles.conf")
+            return
+        }
         url = TabStore.configDirectory().appendingPathComponent("profiles.conf")
+    }
+
+    /// `PI_OVERLAY_PREVIEW` runs render one PNG and exit; they never own user state.
+    static var isPreviewRun: Bool {
+        ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW"] != nil
     }
 
     func load() -> Loaded {
@@ -1836,12 +2015,59 @@ final class ProfileStore {
                 if !value.isEmpty { active = value }
                 continue
             }
-            if let equals = line.firstIndex(of: "="),
-               String(line[..<equals]).trimmingCharacters(in: .whitespaces).lowercased() == "active" {
+
+            // Section metadata for IM profiles. Unknown keys fall through so a
+            // tab path containing '=' is still a tab path.
+            if let equals = line.firstIndex(of: "=") {
+                let key = String(line[..<equals])
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased()
                 let value = String(line[line.index(after: equals)...])
                     .trimmingCharacters(in: .whitespaces)
-                if !value.isEmpty { active = value }
-                continue
+
+                if key == "active" {
+                    if !value.isEmpty { active = value }
+                    continue
+                }
+
+                if let index = current {
+                    switch key {
+                    case "provider", "cli", "cli_path", "user", "user_label", "user_id",
+                         "app", "app_id", "event", "event_command", "stream",
+                         "watch", "watch_keys", "root", "root_path", "sync", "sync_threads":
+                        var account = profiles[index].im ?? ImAccount()
+                        switch key {
+                        case "provider":
+                            account.provider = value.isEmpty ? "lark" : value
+                        case "cli", "cli_path":
+                            account.cliPath = (value as NSString).expandingTildeInPath
+                        case "event", "event_command", "stream":
+                            // A command, not a path: keep it verbatim so `~` and
+                            // `$HOME` are expanded by the login shell that runs it.
+                            account.eventCommand = value
+                        case "watch", "watch_keys":
+                            account.watchKeys = value
+                        case "root", "root_path":
+                            account.rootPath = (value as NSString).expandingTildeInPath
+                        case "sync", "sync_threads":
+                            account.syncLimit = value
+                        case "user", "user_label":
+                            account.userLabel = value
+                        case "user_id":
+                            account.userID = value
+                        case "app":
+                            account.appName = value
+                        case "app_id":
+                            account.appID = value
+                        default:
+                            break
+                        }
+                        profiles[index].im = account
+                        continue
+                    default:
+                        break
+                    }
+                }
             }
 
             var tabLine = line
@@ -1901,6 +2127,18 @@ final class ProfileStore {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         let isSymlink = (attributes?[.type] as? FileAttributeType) == .typeSymbolicLink
 
+        // Keep one previous generation before replacing the file. A clobbered
+        // in-memory list (or a preview seed) must never be able to erase saved
+        // profiles without a copy to restore from.
+        if let existing = try? String(contentsOf: url, encoding: .utf8),
+           existing != text {
+            try? existing.write(
+                to: url.appendingPathExtension("bak"),
+                atomically: true,
+                encoding: .utf8
+            )
+        }
+
         do {
             if isSymlink {
                 try text.write(to: url, atomically: false, encoding: .utf8)
@@ -1924,6 +2162,19 @@ final class ProfileStore {
         ]
         for profile in profiles {
             lines.append("[\(profile.name)]")
+            if let im = profile.im {
+                lines.append("provider = \(im.provider)")
+                if !im.cliPath.isEmpty { lines.append("cli = \(im.cliPath)") }
+                if !im.userLabel.isEmpty { lines.append("user = \(im.userLabel)") }
+                if !im.userID.isEmpty { lines.append("user_id = \(im.userID)") }
+                if !im.appName.isEmpty { lines.append("app = \(im.appName)") }
+                if !im.appID.isEmpty { lines.append("app_id = \(im.appID)") }
+                if !im.eventCommand.isEmpty { lines.append("event = \(im.eventCommand)") }
+                if !im.watchKeys.isEmpty { lines.append("watch = \(im.watchKeys)") }
+                if !im.rootPath.isEmpty { lines.append("root = \(im.rootPath)") }
+                if !im.syncLimit.isEmpty { lines.append("sync = \(im.syncLimit)") }
+                lines.append("")
+            }
             for tab in profile.tabs {
                 let marker = tab.active ? "* " : "  "
                 var line = marker + tab.path
@@ -1933,6 +2184,956 @@ final class ProfileStore {
             lines.append("")
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+/// One profile from the short-lived IM-only format. The first IM build stored
+/// chat accounts in `im-profiles.conf`; they are imported into `profiles.conf`
+/// once and the old file is renamed so it is not imported twice.
+struct LegacyImProfile {
+    let name: String
+    let provider: String
+    let cliPath: String
+    let userID: String
+    let userLabel: String
+    let appID: String
+    let appName: String
+}
+
+final class LegacyImProfileStore {
+    let url: URL
+
+    init() {
+        if let override = ProcessInfo.processInfo.environment["PI_OVERLAY_IM_PROFILES"],
+           !override.isEmpty {
+            url = URL(fileURLWithPath: (override as NSString).expandingTildeInPath)
+            return
+        }
+        // Previews must not archive the user's legacy file as a side effect.
+        if ProfileStore.isPreviewRun {
+            url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("pi-overlay-preview-im-profiles.conf")
+            return
+        }
+        url = TabStore.configDirectory().appendingPathComponent("im-profiles.conf")
+    }
+
+    func exists() -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func load() -> [LegacyImProfile] {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+
+        var profiles: [LegacyImProfile] = []
+        var values: [String: String] = [:]
+        var section: String?
+
+        func flush() {
+            guard let name = section, !name.isEmpty else { return }
+            let cli = values["cli"] ?? values["cli_path"] ?? ""
+            let user = values["user"] ?? values["user_label"] ?? ""
+            guard !cli.isEmpty, !user.isEmpty else { return }
+            guard !profiles.contains(where: {
+                $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }) else { return }
+            profiles.append(LegacyImProfile(
+                name: name,
+                provider: values["provider"] ?? "lark",
+                cliPath: (cli as NSString).expandingTildeInPath,
+                userID: values["user_id"] ?? "",
+                userLabel: user,
+                appID: values["app_id"] ?? "",
+                appName: values["app"] ?? ""
+            ))
+        }
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+
+            if line.hasPrefix("["), line.hasSuffix("]"), line.count > 2 {
+                flush()
+                section = String(line.dropFirst().dropLast())
+                    .trimmingCharacters(in: .whitespaces)
+                values = [:]
+                continue
+            }
+
+            guard let equals = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<equals])
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            let value = String(line[line.index(after: equals)...])
+                .trimmingCharacters(in: .whitespaces)
+            values[key] = value
+        }
+        flush()
+        return profiles
+    }
+
+    /// Keep the old file for reference, but make sure it is not imported again.
+    func archive() {
+        let destination = url.appendingPathExtension("migrated")
+        try? FileManager.default.removeItem(at: destination)
+        do {
+            try FileManager.default.moveItem(at: url, to: destination)
+            debugLog("legacy im-profiles.conf archived to \(destination.path)")
+        } catch {
+            debugLog("could not archive legacy im-profiles.conf: \(error.localizedDescription)")
+        }
+    }
+}
+
+/// One account declared by a Lark CLI config. `~/.lark-cli/config.json` lists
+/// apps, and each app has the users that signed in to it.
+struct LarkUserProfile {
+    let appName: String
+    let appID: String
+    let userID: String
+    let userName: String
+
+    var userLabel: String {
+        userID.isEmpty ? userName : (userName.isEmpty ? userID : userName)
+    }
+
+    var appLabel: String {
+        appName.isEmpty ? appID : appName
+    }
+
+    /// Shown in the dialog's combo box.
+    var displayName: String {
+        var parts = [userLabel]
+        if !appLabel.isEmpty { parts.append(appLabel) }
+        if !userID.isEmpty { parts.append(userID) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Default profile name, e.g. "Lark · jr · Abdul Mateen".
+    var profileName: String {
+        var parts = ["Lark"]
+        if !appLabel.isEmpty { parts.append(appLabel) }
+        if !userLabel.isEmpty { parts.append(userLabel) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Reads the accounts already signed in to the Lark CLI. The CLI keeps its
+/// state in `~/.lark-cli/config.json`; older/newer layouts under
+/// `~/.config/lark-cli` are checked too, and PI_OVERLAY_LARK_CONFIG overrides.
+enum LarkProfileScanner {
+    static func configURLs() -> [URL] {
+        var urls: [URL] = []
+        if let override = ProcessInfo.processInfo.environment["PI_OVERLAY_LARK_CONFIG"],
+           !override.isEmpty {
+            urls.append(URL(fileURLWithPath: (override as NSString).expandingTildeInPath))
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        urls.append(home.appendingPathComponent(".lark-cli/config.json"))
+        let configHome = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"]
+            .flatMap { $0.isEmpty ? nil : $0 }
+            .map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+            ?? home.appendingPathComponent(".config")
+        urls.append(configHome.appendingPathComponent("lark-cli/config.json"))
+        urls.append(configHome.appendingPathComponent("lark/config.json"))
+
+        var seen = Set<String>()
+        return urls.filter { url in
+            let path = url.standardizedFileURL.path
+            guard !seen.contains(path) else { return false }
+            seen.insert(path)
+            return FileManager.default.fileExists(atPath: path)
+        }
+    }
+
+    static func configuredProfiles() -> (profiles: [LarkUserProfile], configPaths: [String]) {
+        var profiles: [LarkUserProfile] = []
+        var paths: [String] = []
+        var seen = Set<String>()
+
+        for url in configURLs() {
+            paths.append((url.path as NSString).abbreviatingWithTildeInPath)
+            for profile in loadProfiles(from: url) {
+                let key = "\(profile.appID)|\(profile.userID)|\(profile.userName)|\(profile.appName)"
+                guard !seen.contains(key) else { continue }
+                seen.insert(key)
+                profiles.append(profile)
+            }
+        }
+        return (profiles, paths)
+    }
+
+    static func loadProfiles(from url: URL) -> [LarkUserProfile] {
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let root = object as? [String: Any] else { return [] }
+
+        func text(_ value: Any?) -> String {
+            (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+
+        var result: [LarkUserProfile] = []
+
+        func appendUser(app: [String: Any], user: [String: Any]) {
+            let userID = text(user["userOpenId"]).isEmpty
+                ? text(user["openId"])
+                : text(user["userOpenId"])
+            let userName = text(user["userName"])
+            let appName = text(app["name"])
+            let appID = text(app["appId"])
+            guard !userID.isEmpty || !userName.isEmpty else { return }
+            result.append(LarkUserProfile(
+                appName: appName,
+                appID: appID,
+                userID: userID,
+                userName: userName
+            ))
+        }
+
+        if let apps = root["apps"] as? [[String: Any]] {
+            for app in apps {
+                if let users = app["users"] as? [[String: Any]] {
+                    for user in users { appendUser(app: app, user: user) }
+                }
+            }
+        }
+        // A config with a single app may put users at the root.
+        if let users = root["users"] as? [[String: Any]] {
+            for user in users { appendUser(app: root, user: user) }
+        }
+        return result
+    }
+
+    /// `lark-cli` as found on PATH, then the usual Homebrew locations.
+    static func resolveCLI() -> String {
+        if let override = ProcessInfo.processInfo.environment["PI_OVERLAY_LARK_CLI"],
+           !override.isEmpty {
+            return (override as NSString).expandingTildeInPath
+        }
+
+        let names = ["lark-cli", "lark"]
+        let pathDirs = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+            .split(separator: ":")
+            .map(String.init)
+        let fixed = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("go/bin").path,
+            FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".local/bin").path,
+        ]
+        for directory in pathDirs + fixed {
+            for name in names {
+                let path = (directory as NSString).appendingPathComponent(name)
+                if FileManager.default.isExecutableFile(atPath: path) { return path }
+            }
+        }
+        return "lark-cli"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IM event streamer
+// ---------------------------------------------------------------------------
+
+/// Field access for the two shapes Lark events arrive in. `im.message.receive_v1`
+/// is flattened to the top level (`type`, `chat_id`, `content`, `sender_id`);
+/// chat/membership events keep the raw envelope (`header.event_type` plus a
+/// nested `event` object), and a hand-written bridge may send a plain
+/// `{"event":"message","text":"…"}`. Everything downstream reads events through
+/// these helpers instead of casting the record itself.
+enum ImEventPayload {
+    /// The event key, whatever the shape: `message`, `im.message.receive_v1`, …
+    static func kind(from event: [String: Any]) -> String {
+        if let kind = event["event"] as? String { return kind }
+        if let type = event["type"] as? String { return type }
+        if let header = event["header"] as? [String: Any],
+           let type = header["event_type"] as? String { return type }
+        if let nested = event["event"] as? [String: Any],
+           let type = nested["type"] as? String { return type }
+        return "unknown"
+    }
+
+    /// The raw-envelope body, when the key uses one.
+    static func body(from event: [String: Any]) -> [String: Any]?
+    {
+        event["event"] as? [String: Any]
+    }
+
+    /// First non-empty string for `keys`, at the top level or inside the envelope.
+    private static func string(_ keys: [String], in event: [String: Any]) -> String {
+        for source in [event, body(from: event) ?? [:]] {
+            for key in keys {
+                guard let value = source[key] as? String else { continue }
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return ""
+    }
+
+    /// Best-effort message body, for the prompt prefill.
+    static func messageText(from event: [String: Any]) -> String {
+        string(["text", "message", "content", "body"], in: event)
+    }
+
+    /// Sender open id (`ou_…`) when the event carries one. Used to ignore the
+    /// account's own messages, which would otherwise come back as prompts.
+    static func senderID(from event: [String: Any]) -> String {
+        string(["sender_id", "sender"], in: event)
+    }
+
+    /// A chat the bot was just added to: `(chat id, display name)`.
+    static func chatAddition(from event: [String: Any]) -> (chatID: String, name: String)? {
+        let chatID = string(["chat_id"], in: event)
+        guard !chatID.isEmpty else { return nil }
+        var name = string(["name", "chat_name"], in: event)
+        if name.isEmpty { name = localizedName(from: event) }
+        return (chatID, name.isEmpty ? chatID : name)
+    }
+
+    /// Groups can carry translated names; English first, then whatever exists.
+    private static func localizedName(from event: [String: Any]) -> String {
+        guard let names = (body(from: event) ?? event)["i18n_names"] as? [String: Any] else {
+            return ""
+        }
+        for key in ["en_us", "zh_cn", "ja_jp"] {
+            if let value = names[key] as? String,
+               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return value
+            }
+        }
+        return ""
+    }
+
+    /// A folder name for a chat: the group name, minus anything a path or the
+    /// profiles file cannot carry. Falls back to the chat id when the event has no
+    /// usable name.
+    static func directoryName(for name: String, chatID: String) -> String {
+        let sanitized = name
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+        // A path separator or a colon in a chat name would create extra folders or
+        // confuse the tab label, so each becomes the separator the overlay uses
+        // between title parts.
+        var cleaned = sanitized
+            .components(separatedBy: CharacterSet(charactersIn: "/\\:"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " - ")
+        // A leading dot would hide the folder; a leading dash looks like a flag.
+        while cleaned.hasPrefix(".") || cleaned.hasPrefix("-") {
+            cleaned.removeFirst()
+        }
+        cleaned = String(cleaned.prefix(60)).trimmingCharacters(in: .whitespaces)
+        if cleaned.isEmpty {
+            let suffix = chatID.suffix(6)
+            cleaned = suffix.isEmpty ? "chat" : "chat-\(suffix)"
+        }
+        return cleaned
+    }
+
+    /// A message that *starts* a thread, rather than a reply inside one.
+    ///
+    /// Lark gives the first message of a topic a `thread_id`; replies carry a
+    /// `root_id` as well. A message is treated as a start when it has a
+    /// `thread_id` and no root other than itself — tolerant of the variants
+    /// (`root_id` == `thread_id`, or `root_id` == the message's own id).
+    static func threadStart(
+        from event: [String: Any]
+    ) -> (chatID: String, threadID: String, chatName: String, text: String)? {
+        let threadID = string(["thread_id"], in: event)
+        guard !threadID.isEmpty else { return nil }
+        let chatID = string(["chat_id"], in: event)
+        guard !chatID.isEmpty else { return nil }
+
+        let rootID = string(["root_id"], in: event)
+        let messageID = string(["message_id", "id"], in: event)
+        if !rootID.isEmpty, rootID != threadID, rootID != messageID { return nil }
+
+        return (
+            chatID,
+            threadID,
+            string(["chat_name", "chat_title"], in: event),
+            messageText(from: event)
+        )
+    }
+
+    /// Session display name for a thread: its first line, or the thread id when the
+    /// first message has no text (an image-only thread still gets a named session).
+    static func sessionTitle(from text: String, threadID: String) -> String {
+        let firstLine = text
+            .split(whereSeparator: { $0.isNewline })
+            .first
+            .map(String.init) ?? text
+        let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            let suffix = threadID.suffix(6)
+            return suffix.isEmpty ? "Thread" : "Thread \(suffix)"
+        }
+        return trimmed.count <= 48 ? trimmed : String(trimmed.prefix(47)) + "…"
+    }
+
+    /// `im.chat.member.bot.added_v1` / `bot_added` style keys.
+    static func isGroupAddition(_ kind: String) -> Bool {
+        kind == ImAccount.groupWatchKey || kind == "bot_added" || kind == "chat_added"
+    }
+}
+
+/// One-shot IM CLI calls (thread sync). The long-lived event stream has its own
+/// child in `ImEventChild`; these are short requests that run to completion, so
+/// they use a timeout instead of a pipe handler. Output goes to temp files rather
+/// than pipes: a chat history dump can exceed a pipe buffer, and reading the pipe
+/// only after `waitUntilExit` would deadlock.
+enum ImCLI {
+    struct Result {
+        let status: Int32
+        let stdout: String
+        let stderr: String
+        /// lark-cli reports throttling as a retryable `"subtype": "rate_limit"`.
+        var isRateLimited: Bool {
+            stderr.contains("rate_limit") || stderr.contains("HTTP 429")
+        }
+    }
+
+    static func run(_ command: String, timeout: TimeInterval = 30) -> Result {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+        let outURL = directory.appendingPathComponent("pi-overlay-im-\(UUID().uuidString).out")
+        let errURL = directory.appendingPathComponent("pi-overlay-im-\(UUID().uuidString).err")
+        FileManager.default.createFile(atPath: outURL.path, contents: nil)
+        FileManager.default.createFile(atPath: errURL.path, contents: nil)
+        defer {
+            try? FileManager.default.removeItem(at: outURL)
+            try? FileManager.default.removeItem(at: errURL)
+        }
+
+        guard let outHandle = try? FileHandle(forWritingTo: outURL),
+              let errHandle = try? FileHandle(forWritingTo: errURL) else {
+            return Result(status: -1, stdout: "", stderr: "could not open capture files")
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-lc", command]
+        process.environment = PiEnvironment.loginShell()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = outHandle
+        process.standardError = errHandle
+        defer {
+            try? outHandle.close()
+            try? errHandle.close()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            return Result(status: -1, stdout: "", stderr: error.localizedDescription)
+        }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning, Date() < deadline {
+            usleep(50_000)
+        }
+        var timedOut = false
+        if process.isRunning {
+            timedOut = true
+            process.terminate()
+        }
+        process.waitUntilExit()
+
+        func text(_ url: URL) -> String {
+            (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        }
+        return Result(
+            status: timedOut ? -2 : process.terminationStatus,
+            stdout: text(outURL),
+            stderr: timedOut ? "timed out after \(Int(timeout))s" : text(errURL)
+        )
+    }
+}
+
+/// One event-command child: a long-lived subscriber, not a poll loop.
+///
+/// `lark-cli event consume` attaches to the local event-bus daemon and holds that
+/// subscription, so each command must exist at most once per profile — a second
+/// copy would deliver every event twice. Hence `start()` refuses to launch twice.
+final class ImEventChild {
+    let profileName: String
+    let command: String
+
+    private let account: ImAccount
+
+    private(set) var isRunning = false
+    private(set) var pid: Int32 = 0
+    private(set) var eventCount = 0
+    private(set) var lastEventAt: Date?
+    /// Last stdout line that was not JSON, or the last message preview. Chat
+    /// CLIs narrate progress on the same pipe, so this is worth keeping.
+    private(set) var lastLine: String?
+    /// "stopped", "exited 1" or a launch error. Shown in the profile tooltip.
+    private(set) var exitReason: String?
+    /// One line of the child's last complaint (`--as bot` missing, bad scope, …).
+    /// "exited 2" on its own tells nobody what to fix.
+    private(set) var lastErrorLine: String?
+
+    var onEvent: (([String: Any]) -> Void)?
+    var onExit: ((Int32) -> Void)?
+
+    /// Recreated per `start()`: a `Process` can only be run once, and a streamer
+    /// that outlived its child has to be able to start again.
+    private var process: Process?
+    private var stdoutPipe = Pipe()
+    private var stderrPipe = Pipe()
+    private var stdinPipe = Pipe()
+    /// NDJSON accumulator, touched only on `bufferQueue`.
+    private var buffer = Data()
+    private let bufferQueue = DispatchQueue(label: "pi-overlay.im-stream")
+    /// Set by `stop()` so the termination handler can tell a deliberate stop
+    /// from the child dying on its own.
+    private var isStopping = false
+    /// Closing an already-closed `FileHandle` raises an ObjC exception Swift
+    /// cannot catch, so stdin is closed at most once.
+    private var isStdinClosed = false
+
+    init(profileName: String, command: String, account: ImAccount) {
+        self.profileName = profileName
+        self.command = command
+        self.account = account
+    }
+
+    /// Human-readable state for one child.
+    var statusLine: String {
+        var line: String
+        if isRunning {
+            line = "running (pid \(pid))"
+        } else if let exitReason {
+            line = exitReason
+        } else {
+            line = "not started"
+        }
+        if !isRunning, let lastErrorLine { line += " — \(lastErrorLine)" }
+        return line
+    }
+
+    /// Keeps a one-line reason from stderr. `lark-cli` prints a pretty JSON error
+    /// object there, so the `message` field is worth more than the first line.
+    private func recordStderr(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        var reason = ""
+        if let key = trimmed.range(of: "\"message\"") {
+            let rest = trimmed[key.upperBound...]
+            if let open = rest.firstIndex(of: "\""),
+               let close = rest[rest.index(after: open)...].firstIndex(of: "\"") {
+                reason = String(rest[rest.index(after: open)..<close])
+            }
+        }
+        if reason.isEmpty {
+            reason = trimmed.split(separator: "\n").first.map(String.init) ?? trimmed
+        }
+        lastErrorLine = String(reason.prefix(140))
+    }
+
+    @discardableResult
+    func start() -> Bool {
+        guard !isRunning else { return true }
+        guard !command.isEmpty else {
+            exitReason = "no event command configured"
+            return false
+        }
+
+        // A login shell resolves `lark-cli` on the user's PATH; a Finder-launched
+        // app starts with a minimal one. Running through zsh also means the
+        // command may be a pipeline or use `~`/`$HOME`.
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        let stdinPipe = Pipe()
+        self.stdoutPipe = stdoutPipe
+        self.stderrPipe = stderrPipe
+        self.stdinPipe = stdinPipe
+
+        let process = Process()
+        self.process = process
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-lc", command]
+        process.standardInput = stdinPipe
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        var environment = PiEnvironment.loginShell()
+        environment["PI_OVERLAY_IM_PROFILE"] = profileName
+        environment["PI_OVERLAY_IM_PROVIDER"] = account.provider
+        if !account.userLabel.isEmpty {
+            environment["PI_OVERLAY_IM_USER"] = account.userLabel
+        }
+        if !account.userID.isEmpty {
+            environment["PI_OVERLAY_IM_USER_ID"] = account.userID
+        }
+        if !account.appName.isEmpty {
+            environment["PI_OVERLAY_IM_APP"] = account.appName
+        }
+        if !account.appID.isEmpty {
+            environment["PI_OVERLAY_IM_APP_ID"] = account.appID
+        }
+        if !account.cliPath.isEmpty {
+            environment["PI_OVERLAY_IM_CLI"] = account.cliPath
+        }
+        process.environment = environment
+
+        isStopping = false
+        exitReason = nil
+        lastErrorLine = nil
+        buffer.removeAll(keepingCapacity: true)
+        isStdinClosed = false
+
+        process.terminationHandler = { [weak self] proc in
+            let status = proc.terminationStatus
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // A restarted streamer already owns newer pipes; only clear the
+                // state of the child this handler belongs to.
+                guard self.process === proc else { return }
+                self.isRunning = false
+                proc.standardOutput.map { ($0 as? Pipe)?.fileHandleForReading.readabilityHandler = nil }
+                proc.standardError.map { ($0 as? Pipe)?.fileHandleForReading.readabilityHandler = nil }
+                self.exitReason = self.isStopping ? "stopped" : "exited \(status)"
+                self.onExit?(status)
+            }
+        }
+
+        do {
+            try process.run()
+        } catch {
+            exitReason = "launch failed: \(error.localizedDescription)"
+            debugLog("im stream launch failed profile=\(profileName): \(error.localizedDescription)")
+            return false
+        }
+
+        isRunning = true
+        pid = process.processIdentifier
+
+        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let self else { return }
+            self.bufferQueue.async { [weak self] in
+                self?.consume(data)
+            }
+        }
+
+        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            debugLog("im stream stderr profile=\(self?.profileName ?? ""): \(trimmed)")
+            // `lastErrorLine` is read on the main queue (profile tooltip).
+            DispatchQueue.main.async { self?.recordStderr(trimmed) }
+        }
+
+        debugLog("im stream launched profile=\(profileName) pid=\(pid)")
+        return true
+    }
+
+    func stop() {
+        guard isRunning, let process else { return }
+        isStopping = true
+        // Closing stdin is the polite stop: a consumer loop that watches for EOF
+        // exits on its own and closes the socket it owns. SIGTERM is the fallback
+        // for commands that ignore it.
+        if !isStdinClosed {
+            // Closing an already-closed FileHandle raises an ObjC exception Swift
+            // cannot catch, so this happens at most once.
+            try? stdinPipe.fileHandleForWriting.close()
+            isStdinClosed = true
+        }
+        let proc = process
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            if proc.isRunning { proc.terminate() }
+        }
+        debugLog("im stream stopping profile=\(profileName) pid=\(pid)")
+    }
+
+    /// Splits the NDJSON stream on newlines and hands each object to `onEvent`.
+    private func consume(_ data: Data) {
+        buffer.append(data)
+        // A command that prints without newlines must not grow this forever.
+        if buffer.count > 1 << 20 {
+            buffer.removeAll(keepingCapacity: true)
+            return
+        }
+
+        while let index = buffer.firstIndex(of: 0x0A) {
+            let lineData = Data(buffer[buffer.startIndex..<index])
+            buffer.removeSubrange(buffer.startIndex...index)
+            guard let text = String(data: lineData, encoding: .utf8) else { continue }
+            let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+
+            guard let json = line.data(using: .utf8),
+                  let event = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any]
+            else {
+                // Not every line is an event: `lark-cli` prints ready/exit markers
+                // unless `--quiet` is passed, and those are worth keeping.
+                DispatchQueue.main.async { [weak self] in
+                    self?.lastLine = String(line.prefix(200))
+                }
+                continue
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.eventCount += 1
+                self.lastEventAt = Date()
+                self.onEvent?(event)
+            }
+        }
+    }
+}
+
+/// The watchdog for one IM profile: one `ImEventChild` per event command.
+///
+/// Lark's `event consume` subscribes to a single EventKey, so watching messages
+/// *and* chat membership means two children. They are kept apart rather than
+/// merged through a shell (`cmd & cmd & wait`) because two processes writing to
+/// one pipe can interleave a JSON line that is longer than a pipe buffer.
+final class ImEventStreamer {
+    let profileName: String
+    let commands: [String]
+
+    private let account: ImAccount
+    private var children: [ImEventChild] = []
+
+    var onEvent: (([String: Any]) -> Void)?
+    /// Called for one child's exit; the rest usually keep running.
+    var onExit: ((String, Int32) -> Void)?
+
+    init(profileName: String, account: ImAccount) {
+        self.profileName = profileName
+        self.account = account
+        self.commands = account.resolvedEventCommands
+    }
+
+    var isRunning: Bool { children.contains { $0.isRunning } }
+    var eventCount: Int { children.reduce(0) { $0 + $1.eventCount } }
+    var pids: [Int32] { children.filter { $0.isRunning }.map { $0.pid } }
+
+    /// State for the profile tooltip.
+    var statusLine: String {
+        let running = children.filter { $0.isRunning }
+        var line: String
+        if !children.isEmpty, running.count == children.count {
+            let pids = running.map { "pid \($0.pid)" }.joined(separator: ", ")
+            line = "Stream: running (\(pids))"
+        } else if !running.isEmpty {
+            line = "Stream: \(running.count)/\(children.count) running"
+        } else if let failed = children.first(where: { $0.exitReason != nil }) {
+            line = "Stream: \(failed.exitReason ?? "")"
+            if let detail = failed.lastErrorLine { line += " — \(detail)" }
+        } else {
+            line = "Stream: not started"
+        }
+        if eventCount > 0 { line += " · \(eventCount) event(s)" }
+        return line
+    }
+
+    /// Starts every command that is not already running. A running child is left
+    /// alone: it holds a daemon subscription, and a second copy would duplicate
+    /// every event. Returns true when at least one child is up.
+    @discardableResult
+    func start() -> Bool {
+        guard !commands.isEmpty else { return false }
+
+        // Match by command so a restarted profile reuses the child that survived
+        // (an earlier version of this profile may have had fewer commands).
+        var live: [String: ImEventChild] = [:]
+        for child in children where child.isRunning {
+            live[child.command] = child
+        }
+
+        children = commands.map { command in
+            if let running = live[command] { return running }
+            let child = ImEventChild(
+                profileName: profileName,
+                command: command,
+                account: account
+            )
+            child.onEvent = { [weak self] event in self?.onEvent?(event) }
+            child.onExit = { [weak self] status in self?.onExit?(command, status) }
+            _ = child.start()
+            return child
+        }
+        return isRunning
+    }
+
+    func stop() {
+        for child in children { child.stop() }
+        children.removeAll()
+    }
+}
+
+/// Per-profile chat bookkeeping for IM profiles.
+///
+/// A chat's tab is a folder (`<root>/<group name>`), and a thread gets a session
+/// file inside it. Neither can be re-derived from a message event — the event
+/// carries only `chat_id`, and the folder name came from the chat's *name* — so the
+/// two mappings are persisted next to profiles.conf:
+///
+///     { "chats":   { "<profile>": { "<chat_id>": "<folder>" } },
+///       "threads": { "<profile>": { "<chat_id>|<thread_id>": "<session>" } } }
+///
+/// The thread map also makes the session idempotent: a redelivered thread-start
+/// event must not create a second empty session.
+final class ImChatStore {
+    let url: URL
+    /// The thread sync makes its API calls off the main queue and then writes here
+    /// while live events read the same maps.
+    private let lock = NSLock()
+    private var chats: [String: [String: String]] = [:]
+    private var threads: [String: [String: String]] = [:]
+    /// Pagination cursor per chat: a channel can hold years of messages, so one
+    /// sync reads a bounded window and the next press continues from here.
+    private var cursors: [String: [String: String]] = [:]
+
+    init() {
+        if let override = ProcessInfo.processInfo.environment["PI_OVERLAY_IM_CHATS"],
+           !override.isEmpty {
+            url = URL(fileURLWithPath: (override as NSString).expandingTildeInPath)
+        } else if ProfileStore.isPreviewRun {
+            // Previews must not touch the user's chat map.
+            url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("pi-overlay-preview-im-chats.json")
+        } else {
+            url = TabStore.configDirectory().appendingPathComponent("im-chats.json")
+        }
+        load()
+    }
+
+    func chatFolder(profile: String, chatID: String) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let path = chats[profile]?[chatID], !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
+    func setChatFolder(_ folder: URL, profile: String, chatID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard chats[profile]?[chatID] != folder.path else { return }
+        chats[profile, default: [:]][chatID] = folder.path
+        save()
+    }
+
+    func chatCursor(profile: String, chatID: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cursors[profile]?[chatID]
+    }
+
+    /// Empty string clears the cursor, so the next sync starts at the newest
+    /// message again.
+    func setChatCursor(_ token: String, profile: String, chatID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if token.isEmpty {
+            cursors[profile]?.removeValue(forKey: chatID)
+            if cursors[profile]?.isEmpty == true { cursors.removeValue(forKey: profile) }
+        } else {
+            cursors[profile, default: [:]][chatID] = token
+        }
+        save()
+    }
+
+    /// Saves many thread sessions with one file write; a first sync of a busy
+    /// channel can add hundreds.
+    func setThreadSessions(
+        _ paths: [(threadID: String, path: String)],
+        profile: String,
+        chatID: String
+    ) {
+        guard !paths.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        for entry in paths {
+            threads[profile, default: [:]][threadKey(chatID: chatID, threadID: entry.threadID)] = entry.path
+        }
+        save()
+    }
+
+    /// The chat a folder belongs to, for the sync button: a tab knows its folder,
+    /// not its channel.
+    func chatID(profile: String, folder: URL) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let target = PiPaths.canonical(folder.path)
+        for (chatID, path) in chats[profile] ?? [:] where PiPaths.canonical(path) == target {
+            return chatID
+        }
+        return nil
+    }
+
+    func threadSession(profile: String, chatID: String, threadID: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return threads[profile]?[threadKey(chatID: chatID, threadID: threadID)]
+    }
+
+    func setThreadSession(_ path: String, profile: String, chatID: String, threadID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        threads[profile, default: [:]][threadKey(chatID: chatID, threadID: threadID)] = path
+        save()
+    }
+
+    private func threadKey(chatID: String, threadID: String) -> String {
+        "\(chatID)|\(threadID)"
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty,
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let root = object as? [String: Any] else { return }
+        chats = sanitize(root["chats"])
+        threads = sanitize(root["threads"])
+        cursors = sanitize(root["cursors"])
+    }
+
+    private func sanitize(_ value: Any?) -> [String: [String: String]] {
+        guard let root = value as? [String: Any] else { return [:] }
+        var result: [String: [String: String]] = [:]
+        for (profile, entries) in root {
+            guard let map = entries as? [String: String], !map.isEmpty else { continue }
+            result[profile] = map
+        }
+        return result
+    }
+
+    private func save() {
+        let payload: [String: Any] = ["chats": chats, "threads": threads, "cursors": cursors]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: payload,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ) else { return }
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try data.write(to: url, options: .atomic)
+        } catch {
+            debugLog("im-chats.json write failed: \(error.localizedDescription)")
+        }
     }
 }
 
@@ -1963,6 +3164,17 @@ enum PiSessionStore {
             + "--"
     }
 
+    /// pi's agent directory: `PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`.
+    static func agentDirectory() -> URL {
+        let environment = ProcessInfo.processInfo.environment
+        if let custom = environment["PI_CODING_AGENT_DIR"], !custom.isEmpty {
+            return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
+        }
+        return URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".pi")
+            .appendingPathComponent("agent")
+    }
+
     static func directory(for cwd: URL) -> URL {
         let environment = ProcessInfo.processInfo.environment
 
@@ -1970,19 +3182,88 @@ enum PiSessionStore {
             return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
         }
 
-        let agentDirectory: URL
-        if let custom = environment["PI_CODING_AGENT_DIR"], !custom.isEmpty {
-            agentDirectory = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
-        } else {
-            agentDirectory = URL(fileURLWithPath: NSHomeDirectory())
-                .appendingPathComponent(".pi")
-                .appendingPathComponent("agent")
-        }
-
-        let resolved = cwd.standardizedFileURL.resolvingSymlinksInPath().path
-        return agentDirectory
+        let resolved = PiPaths.canonical(cwd.path)
+        return agentDirectory()
             .appendingPathComponent("sessions")
             .appendingPathComponent(encodedDirectoryName(for: resolved))
+    }
+
+    /// Creates an empty, named session for `cwd` in pi's session folder.
+    ///
+    /// The file is what pi itself would write for a session nobody has talked in
+    /// yet: a `version 3` header line plus a `session_info` entry carrying the
+    /// display name (see pi's `docs/session-format.md`). pi creates sessions lazily
+    /// on the first prompt, so a chat thread needs this placeholder to be pickable
+    /// in the Sessions row before anyone continues it. Nothing is sent to a model.
+    @discardableResult
+    static func createEmptySession(in cwd: URL, name: String) -> URL? {
+        let resolvedCwd = PiPaths.canonical(cwd.path)
+        let directory = directory(for: URL(fileURLWithPath: resolvedCwd))
+        do {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
+            )
+        } catch {
+            debugLog("session create failed dir=\(directory.path): \(error.localizedDescription)")
+            return nil
+        }
+
+        let now = Date()
+        let sessionID = UUID().uuidString.lowercased()
+        var lines: [String] = []
+
+        guard let header = jsonLine([
+            "type": "session",
+            "version": 3,
+            "id": sessionID,
+            "timestamp": isoTimestamp(now),
+            "cwd": resolvedCwd,
+        ]) else { return nil }
+        lines.append(header)
+
+        // Same sanitiser pi applies to `/name`: newlines collapse to spaces.
+        let cleaned = name
+            .replacingOccurrences(of: "[\r\n]+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleaned.isEmpty,
+           let info = jsonLine([
+               "type": "session_info",
+               "id": String(sessionID.prefix(8)),
+               "parentId": NSNull(),
+               "timestamp": isoTimestamp(now),
+               "name": cleaned,
+           ]) {
+            lines.append(info)
+        }
+
+        // `<timestamp>_<id>.jsonl`, with `:`/`.` replaced so the name is safe and
+        // still sorts by time — pi's own naming.
+        let stamp = isoTimestamp(now)
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: ".", with: "-")
+        let file = directory.appendingPathComponent("\(stamp)_\(sessionID).jsonl")
+        do {
+            try (lines.joined(separator: "\n") + "\n").write(to: file, atomically: true, encoding: .utf8)
+        } catch {
+            debugLog("session create failed file=\(file.path): \(error.localizedDescription)")
+            return nil
+        }
+        return file
+    }
+
+    private static func isoTimestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    private static func jsonLine(_ object: [String: Any]) -> String? {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        ) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     /// Most recently active sessions first, capped at `limit`.
@@ -2084,6 +3365,126 @@ enum PiSessionStore {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if oneLine.count <= 48 { return oneLine }
         return String(oneLine.prefix(47)) + "…"
+    }
+}
+
+/// pi's saved project-trust decisions: `<agentDir>/trust.json`.
+///
+/// The file is a flat object of canonical absolute paths to `true` / `false`, and
+/// the *closest* ancestor entry wins, so trusting a folder also covers its
+/// subfolders. Print, JSON and RPC modes cannot show pi's interactive trust
+/// prompt, which is the whole reason the overlay needs `/trust`: without a saved
+/// decision the project's `.pi` settings, MCP servers, extensions, skills, prompt
+/// templates and system-prompt files are skipped.
+///
+/// pi writes the same file under a lockfile. A plain read-modify-write is used here
+/// because the overlay is the only writer while it runs and keeps every other
+/// entry intact; a concurrent write from another pi process could still drop this
+/// decision, in which case `/trust` can simply be run again.
+enum PiTrustStore {
+    enum Failure: LocalizedError {
+        case invalidStore(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidStore(let path):
+                return "\(path) is not a pi trust store"
+            }
+        }
+    }
+
+    /// `.pi` entries pi only loads for a trusted folder. A bare `.pi` directory is
+    /// not one of them.
+    private static let protectedResources = [
+        "settings.json", "mcp.json", "extensions", "skills", "prompts", "themes",
+        "SYSTEM.md", "APPEND_SYSTEM.md",
+    ]
+
+    static func url() -> URL {
+        PiSessionStore.agentDirectory().appendingPathComponent("trust.json")
+    }
+
+    /// Key pi would use: `realpath(cwd)`, so `/tmp/x` and `/private/tmp/x` must not
+    /// become two entries. Falls back to the given path, like pi does when the
+    /// folder cannot be resolved.
+    static func key(for directory: URL) -> String {
+        PiPaths.canonical(directory.path)
+    }
+
+    /// Closest saved decision for `directory` or one of its parents.
+    static func decision(for directory: URL) -> Bool? {
+        guard let store = try? load() else { return nil }
+        var current = key(for: directory)
+        while true {
+            if let value = store[current] as? Bool { return value }
+            let parent = (current as NSString).deletingLastPathComponent
+            if parent.isEmpty || parent == current { return nil }
+            current = parent
+        }
+    }
+
+    static func set(_ trusted: Bool, for directory: URL) throws {
+        var store = try load()
+        store[key(for: directory)] = trusted
+        try save(store)
+    }
+
+    /// Which protected resources pi will pick up once the folder is trusted. Used
+    /// to answer "nothing to load here" instead of pretending `/trust` did work.
+    static func projectResources(in directory: URL) -> [String] {
+        let config = directory.appendingPathComponent(".pi")
+        var found = protectedResources.compactMap { name -> String? in
+            FileManager.default.fileExists(
+                atPath: config.appendingPathComponent(name).path
+            ) ? ".pi/\(name)" : nil
+        }
+
+        // Project skills may sit in `.agents/skills` of this folder or a parent.
+        // The user-level ~/.agents/skills is a user resource, never a project one.
+        let home = FileManager.default.homeDirectoryForCurrentUser
+            .standardizedFileURL.resolvingSymlinksInPath().path
+        var current = key(for: directory)
+        while true {
+            let skills = current + "/.agents/skills"
+            if skills != home + "/.agents/skills",
+               FileManager.default.fileExists(atPath: skills) {
+                found.append((current as NSString).abbreviatingWithTildeInPath + "/.agents/skills")
+                break
+            }
+            let parent = (current as NSString).deletingLastPathComponent
+            if parent.isEmpty || parent == current { break }
+            current = parent
+        }
+        return found
+    }
+
+    private static func load() throws -> [String: Any] {
+        let path = url()
+        guard let data = try? Data(contentsOf: path), !data.isEmpty else { return [:] }
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let store = object as? [String: Any] else {
+            throw Failure.invalidStore(path.path)
+        }
+        return store
+    }
+
+    private static func save(_ store: [String: Any]) throws {
+        let path = url()
+        try FileManager.default.createDirectory(
+            at: path.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        // Parse-compatible with pi's own writer: sorted keys, pretty printed, plain
+        // (`\/` is not escaped), trailing newline, and only boolean/null values.
+        // Anything else is dropped, the way pi's writer drops it.
+        let sanitized = store.filter { $0.value is Bool || $0.value is NSNull }
+        let json = try JSONSerialization.data(
+            withJSONObject: sanitized,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
+        var text = String(decoding: json, as: UTF8.self)
+        if !text.hasSuffix("\n") { text += "\n" }
+        try text.write(to: path, atomically: true, encoding: .utf8)
     }
 }
 
@@ -3494,6 +4895,336 @@ final class RpcTab {
     }
 }
 
+/// Sheet contents for **New IM Profile…**. It asks for a CLI path and the
+/// account that CLI is signed in as. Lark is the only provider for now; when
+/// more arrive, the provider popup gains items and the scanner below switches
+/// on it.
+final class ImProfileEditor: NSObject, NSTextFieldDelegate, NSComboBoxDelegate {
+    let accessoryView: NSView
+    let initialFirstResponder: NSTextField
+
+    /// Called whenever the Create button's enabled state should change.
+    var onValidationChanged: ((Bool) -> Void)?
+
+    weak var alertWindow: NSWindow?
+
+    private let providerPopup: NSPopUpButton
+    private let cliField: NSTextField
+    private let browseButton: NSButton
+    private let userCombo: NSComboBox
+    private let eventField: NSTextField
+    private let watchGroupsButton: NSButton
+    private let nameField: NSTextField
+    private let hintLabel: NSTextField
+
+    private let larkProfiles: [LarkUserProfile]
+    private let configPaths: [String]
+    private let existingNames: Set<String>
+    private var nameWasEdited = false
+    private var eventWasEdited = false
+    private var suggestedName = ""
+
+    init(existingNames: Set<String>) {
+        self.existingNames = Set(existingNames.map { $0.lowercased() })
+        let scan = LarkProfileScanner.configuredProfiles()
+        larkProfiles = scan.profiles
+        configPaths = scan.configPaths
+
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 292))
+        accessoryView = view
+
+        providerPopup = NSPopUpButton(frame: NSRect(x: 124, y: 250, width: 356, height: 26))
+        providerPopup.addItem(withTitle: "Lark")
+        providerPopup.toolTip = "Chat platform the CLI talks to"
+
+        cliField = NSTextField(frame: NSRect(x: 124, y: 216, width: 248, height: 26))
+        cliField.stringValue = LarkProfileScanner.resolveCLI()
+        cliField.placeholderString = "lark-cli"
+        cliField.toolTip = "Path to the chat CLI executable"
+
+        browseButton = NSButton(frame: NSRect(x: 382, y: 216, width: 98, height: 26))
+        browseButton.title = "Browse…"
+        browseButton.bezelStyle = .rounded
+        browseButton.toolTip = "Choose the CLI executable"
+
+        userCombo = NSComboBox(frame: NSRect(x: 124, y: 182, width: 356, height: 26))
+        userCombo.isEditable = true
+        userCombo.completes = true
+        userCombo.numberOfVisibleItems = 6
+        userCombo.hasVerticalScroller = true
+        userCombo.placeholderString = "Lark user name or open id"
+        userCombo.toolTip = "Account the CLI should act as"
+        userCombo.addItems(withObjectValues: larkProfiles.map { $0.displayName })
+        if !larkProfiles.isEmpty {
+            userCombo.selectItem(at: 0)
+        }
+        userCombo.stringValue = larkProfiles.first?.displayName ?? ""
+
+        // The event command is stored in profiles.conf, so it stays the same
+        // source across launches. Pre-filling it with the provider default keeps
+        // it editable instead of magic.
+        eventField = NSTextField(frame: NSRect(x: 124, y: 148, width: 356, height: 26))
+        eventField.placeholderString = "Event command (runs when the profile opens)"
+        eventField.toolTip =
+            "Shell command whose stdout is newline-delimited JSON events. "
+            + "It runs once when the profile is first selected and keeps streaming."
+
+        // A second subscription, not a second command: `lark-cli event consume`
+        // takes one EventKey, so chat membership gets its own child.
+        watchGroupsButton = NSButton(
+            checkboxWithTitle: "New group chats become tabs",
+            target: nil,
+            action: nil
+        )
+        watchGroupsButton.frame = NSRect(x: 124, y: 120, width: 356, height: 20)
+        watchGroupsButton.font = Theme.font(12)
+        watchGroupsButton.state = .on
+        watchGroupsButton.toolTip =
+            "Also subscribe to im.chat.member.bot.added_v1; a group the bot joins "
+            + "gets a folder and a tab in this profile"
+
+        nameField = NSTextField(frame: NSRect(x: 124, y: 82, width: 356, height: 26))
+        nameField.placeholderString = "Profile name"
+        nameField.toolTip = "Label shown in the profile menu"
+        initialFirstResponder = nameField
+
+        hintLabel = NSTextField(wrappingLabelWithString: "")
+        hintLabel.frame = NSRect(x: 0, y: 8, width: 480, height: 58)
+        hintLabel.font = Theme.font(11)
+        hintLabel.textColor = Theme.textSecondary
+        hintLabel.maximumNumberOfLines = 3
+
+        super.init()
+
+        suggestedName = suggestedProfileName()
+        nameField.stringValue = suggestedName
+        eventField.stringValue = suggestedEventCommand()
+
+        providerPopup.target = self
+        providerPopup.action = #selector(providerChanged)
+        browseButton.target = self
+        browseButton.action = #selector(browseCLI)
+        userCombo.delegate = self
+        eventField.delegate = self
+        nameField.delegate = self
+
+        view.addSubview(label("Provider", y: 255))
+        view.addSubview(providerPopup)
+        view.addSubview(label("CLI path", y: 221))
+        view.addSubview(cliField)
+        view.addSubview(browseButton)
+        view.addSubview(label("User profile", y: 187))
+        view.addSubview(userCombo)
+        view.addSubview(label("Event command", y: 153))
+        view.addSubview(eventField)
+        view.addSubview(label("Chat watch", y: 123))
+        view.addSubview(watchGroupsButton)
+        view.addSubview(label("Profile name", y: 87))
+        view.addSubview(nameField)
+        view.addSubview(hintLabel)
+
+        refreshHint()
+    }
+
+    /// Enables the alert's Create button only when the form can be saved.
+    var isValidProfile: Bool {
+        validatedProfile(showErrors: false) != nil
+    }
+
+    /// Builds the profile from the current values. On failure the hint label
+    /// explains what is missing and nil is returned.
+    func validatedProfile() -> OverlayProfile? {
+        validatedProfile(showErrors: true)
+    }
+
+    private func validatedProfile(showErrors: Bool) -> OverlayProfile? {
+        let cli = cliField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cli.isEmpty else {
+            if showErrors { showHint("CLI path is required.", error: true) }
+            return nil
+        }
+
+        let rawUser = userCombo.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawUser.isEmpty else {
+            if showErrors { showHint("Choose a configured user or type a user name.", error: true) }
+            return nil
+        }
+
+        let rawName = nameField.stringValue
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "[", with: "(")
+            .replacingOccurrences(of: "]", with: ")")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawName.isEmpty else {
+            if showErrors { showHint("Profile name is required.", error: true) }
+            return nil
+        }
+        let name = String(rawName.prefix(40))
+        guard !existingNames.contains(name.lowercased()) else {
+            if showErrors {
+                showHint("A profile named “\(name)” already exists.", error: true)
+            }
+            return nil
+        }
+
+        let index = userCombo.indexOfSelectedItem
+        let selected = index >= 0 && index < larkProfiles.count
+            && larkProfiles[index].displayName == rawUser
+            ? larkProfiles[index]
+            : nil
+
+        return OverlayProfile(
+            name: name,
+            tabs: [],
+            im: ImAccount(
+                provider: (providerPopup.titleOfSelectedItem ?? "Lark").lowercased(),
+                cliPath: (cli as NSString).expandingTildeInPath,
+                userID: selected?.userID ?? "",
+                userLabel: selected?.userLabel ?? rawUser,
+                appID: selected?.appID ?? "",
+                appName: selected?.appName ?? "",
+                eventCommand: eventField.stringValue
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                watchKeys: watchGroupsButton.state == .on
+                    ? ImAccount.groupWatchKey
+                    : "none"
+            )
+        )
+    }
+
+    private func label(_ text: String, y: CGFloat) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.frame = NSRect(x: 0, y: y, width: 116, height: 18)
+        label.alignment = .right
+        label.font = Theme.font(12, .medium)
+        label.textColor = Theme.textSecondary
+        return label
+    }
+
+    private func suggestedProfileName() -> String {
+        let index = userCombo.indexOfSelectedItem
+        if index >= 0 && index < larkProfiles.count,
+           larkProfiles[index].displayName == userCombo.stringValue {
+            return larkProfiles[index].profileName
+        }
+        let user = userCombo.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return user.isEmpty ? "Lark profile" : "Lark · \(user)"
+    }
+
+    private func suggestedEventCommand() -> String {
+        let index = userCombo.indexOfSelectedItem
+        let selected = index >= 0 && index < larkProfiles.count
+            && larkProfiles[index].displayName == userCombo.stringValue
+            ? larkProfiles[index]
+            : nil
+        let account = ImAccount(
+            provider: (providerPopup.titleOfSelectedItem ?? "Lark").lowercased(),
+            cliPath: cliField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            userLabel: userCombo.stringValue
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            appName: selected?.appName ?? ""
+        )
+        return account.resolvedEventCommand
+    }
+
+    /// Keeps the pre-filled command in step with the CLI/app pickers until the
+    /// user types their own; after that the field is theirs.
+    private func refreshEventDefault() {
+        guard !eventWasEdited else { return }
+        eventField.stringValue = suggestedEventCommand()
+    }
+
+    private func refreshHint() {
+        let source: String
+        if larkProfiles.isEmpty {
+            let whereText = configPaths.isEmpty
+                ? "No Lark CLI config found in ~/.lark-cli/config.json."
+                : "No signed-in Lark users in \(configPaths.joined(separator: ", "))."
+            source = "\(whereText) Type a user name or open id below, or run `lark-cli` to sign in."
+        } else {
+            let path = configPaths.first ?? "~/.lark-cli/config.json"
+            source = "\(larkProfiles.count) configured Lark user(s) found in \(path). Pick one or type another identifier."
+        }
+
+        // A disabled Create button needs a reason. Show duplicate/empty name
+        // errors instead of the generic source hint.
+        let rawName = nameField.stringValue
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "[", with: "(")
+            .replacingOccurrences(of: "]", with: ")")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawName.isEmpty {
+            showHint("Profile name is required.", error: true)
+        } else if existingNames.contains(String(rawName.prefix(40)).lowercased()) {
+            showHint("A profile named “\(String(rawName.prefix(40)))” already exists.", error: true)
+        } else {
+            showHint(source, error: false)
+        }
+        onValidationChanged?(isValidProfile)
+    }
+
+    private func showHint(_ text: String, error: Bool) {
+        hintLabel.stringValue = text
+        hintLabel.textColor = error ? Theme.bad : Theme.textSecondary
+    }
+
+    @objc private func providerChanged() {
+        refreshEventDefault()
+        refreshHint()
+    }
+
+    @objc private func browseCLI() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use CLI"
+        panel.message = "Choose the chat CLI executable."
+        let current = (cliField.stringValue as NSString).expandingTildeInPath
+        if FileManager.default.fileExists(atPath: current) {
+            panel.directoryURL = URL(fileURLWithPath: current).deletingLastPathComponent()
+        }
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self, response == .OK, let url = panel.url else { return }
+            self.cliField.stringValue = url.path
+            self.nameWasEdited = self.nameField.stringValue != self.suggestedName
+            self.refreshEventDefault()
+            self.refreshHint()
+            self.alertWindow?.makeKey()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = alertWindow {
+            panel.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            panel.begin(completionHandler: finish)
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        let field = obj.object as? NSTextField
+        if field === nameField {
+            nameWasEdited = true
+        } else if field === eventField {
+            eventWasEdited = true
+        } else if field === cliField {
+            refreshEventDefault()
+        } else if (obj.object as? NSComboBox) === userCombo, !nameWasEdited {
+            suggestedName = suggestedProfileName()
+            nameField.stringValue = suggestedName
+        }
+        refreshHint()
+    }
+
+    func comboBoxSelectionDidChange(_ notification: Notification) {
+        if !nameWasEdited {
+            suggestedName = suggestedProfileName()
+            nameField.stringValue = suggestedName
+        }
+        refreshEventDefault()
+        refreshHint()
+    }
+}
+
 final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate {
     let window: OverlayWindow
     let keyTape: KeyTapeView
@@ -3531,6 +5262,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     let sessionIcon: NSImageView
     let sessionPopup: NSPopUpButton
     let newSessionButton: IconButton
+    /// IM profiles only: pulls the channel's threads and creates their sessions.
+    let syncThreadsButton: IconButton
     let sessionLabel: NSTextField
     let headerDivider: NSView
     let responseButton: NSButton
@@ -3602,18 +5335,42 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// Tabs of profiles that are not currently visible. Keeping them (and their
     /// RPC children) alive lets a running turn finish after a profile switch.
     private struct ProfileRuntime {
-        let tabs: [RpcTab]
+        /// `var` because a chat tab can be created while the profile is parked.
+        var tabs: [RpcTab]
         let activeTabID: UUID?
         let missingPaths: [String]
     }
     private var profileRuntime: [String: ProfileRuntime] = [:]
+    /// One chat-event streamer per IM profile, keyed by profile name. Started the
+    /// first time the profile is selected and then kept, so a parked profile
+    /// keeps receiving messages while another one is on screen.
+    private var imStreamers: [String: ImEventStreamer] = [:]
+    /// Chat messages waiting for their profile to be active with an empty prompt
+    /// box. Never auto-sent: an inbound message must not put words in pi's mouth
+    /// without the user pressing Send.
+    private var imInbox: [String: [String]] = [:]
+    /// Which folder each chat owns and which session each thread got. Persisted, so
+    /// a message event (which carries only `chat_id`) still resolves to a folder
+    /// after a restart.
+    private let imChats = ImChatStore()
+    /// One thread sync at a time: each one is a handful of rate-limited API calls.
+    private var syncInFlight = false
     private var pendingSessions: Set<String> = []
     private var dialogQueue: [(tabID: UUID, request: [String: Any])] = []
     private var dialogVisible = false
     /// Kept while the remote folder sheet is up.
     private var remoteBrowser: RemoteFolderBrowser?
+    /// Kept while the New IM Profile sheet is up; its controls are the sheet's
+    /// target/action pairs, so it has to outlive beginSheetModal()'s return.
+    private var imProfileEditor: ImProfileEditor?
 
     private var isSelfMode: Bool { mode == .selfHost || mode == .selfTerminal }
+
+    /// Whether the visible profile carries a chat account, which is what the
+    /// thread-sync button needs.
+    private var activeProfileIsIm: Bool {
+        profiles.first(where: { $0.name == activeProfileName })?.isIm == true
+    }
 
     private func hasSession(for key: String) -> Bool {
         if mode == .selfHost {
@@ -3929,6 +5686,22 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         newSessionButton.isHidden = mode != .selfHost
         newSessionButton.isEnabled = false
         container.addSubview(newSessionButton)
+
+        // Sync threads: a chat's history can hold threads that started while the
+        // overlay was not watching, so they need a catch-up path next to the live
+        // event stream. IM profiles only — a workspace profile has no channel.
+        syncThreadsButton = IconButton(
+            symbol: "arrow.trianglehead.2.clockwise.rotate.90",
+            size: 14,
+            tint: Theme.textSecondary,
+            tooltip: "Sync threads from the channel into sessions"
+        )
+        syncThreadsButton.layer?.cornerRadius = Theme.fieldRadius
+        syncThreadsButton.layer?.borderWidth = 1
+        syncThreadsButton.layer?.borderColor = Theme.border.cgColor
+        syncThreadsButton.baseFill = Theme.field
+        syncThreadsButton.isHidden = true
+        container.addSubview(syncThreadsButton)
 
         // Tab strip (RPC self mode only)
         tabBar = NSView(frame: .zero)
@@ -4281,6 +6054,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         newSessionButton.target = self
         newSessionButton.action = #selector(newSession)
         newSessionButton.sendAction(on: [.leftMouseDown])
+
+        syncThreadsButton.target = self
+        syncThreadsButton.action = #selector(syncChatThreads)
+        syncThreadsButton.sendAction(on: [.leftMouseDown])
         responseWebView.navigationDelegate = self
         responseWebView.loadHTMLString(Self.markdownHTML(), baseURL: nil)
 
@@ -4398,6 +6175,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if mode == .selfHost, rpcTabs.isEmpty {
             loadProfiles()
 
+            // The profile opened at launch counts as selected, so its chat stream
+            // starts now rather than on the first manual switch away and back.
+            ensureImStreamer(for: activeProfileName, reason: "launch")
+
             // An explicit --dir beats the saved tabs.
             let explicitDirectory = cliDirectory != nil ? activeDirectory : nil
             if restoreOpenTabs() {
@@ -4446,12 +6227,55 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             activeProfileName = profiles[0].name
         }
 
-        profileStore.save(active: activeProfileName, profiles: profiles)
+        let legacyImStore = importLegacyImProfiles()
+        if profileStore.save(active: activeProfileName, profiles: profiles) {
+            // Only retire the old file after the merged profiles.conf is on disk.
+            legacyImStore?.archive()
+        }
         rebuildProfileMenu()
         debugLog(
             "profiles loaded active=\(activeProfileName) count=\(profiles.count) "
-                + "tabs=\((profiles.first(where: { $0.name == activeProfileName })?.tabs.count ?? 0))"
+                + "tabs=\((profiles.first(where: { $0.name == activeProfileName })?.tabs.count ?? 0)) "
+                + "im=\(profiles.filter { $0.isIm }.count)"
         )
+    }
+
+    /// The first IM build stored chat accounts in `im-profiles.conf`, separately
+    /// from tab profiles. Fold them into `profiles.conf` once; they become
+    /// ordinary profiles (with no tabs yet) that also know their CLI/account.
+    private func importLegacyImProfiles() -> LegacyImProfileStore? {
+        let legacyStore = LegacyImProfileStore()
+        guard legacyStore.exists() else { return nil }
+
+        let legacy = legacyStore.load()
+        guard !legacy.isEmpty else {
+            debugLog("legacy im-profiles.conf has no valid profiles")
+            return nil
+        }
+
+        var imported = 0
+        for old in legacy {
+            let account = ImAccount(
+                provider: old.provider,
+                cliPath: old.cliPath,
+                userID: old.userID,
+                userLabel: old.userLabel,
+                appID: old.appID,
+                appName: old.appName
+            )
+            if let index = profiles.firstIndex(where: { $0.name == old.name }) {
+                if profiles[index].im == nil {
+                    profiles[index].im = account
+                    imported += 1
+                }
+            } else {
+                profiles.append(OverlayProfile(name: old.name, tabs: [], im: account))
+                imported += 1
+            }
+        }
+
+        debugLog("legacy im-profiles.conf imported \(imported) profile(s)")
+        return legacyStore
     }
 
     /// Rebuilds the tab strip from the active profile. Only the active tab gets
@@ -4513,6 +6337,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// Mirrors the active profile's tab strip into profiles.conf.
     private func saveOpenTabs() {
         guard mode == .selfHost else { return }
+        // `renderPreview` replaces `profiles` and `rpcTabs` with seeded fakes and
+        // then calls `rebuildTabBar()`, which lands here. Writing that state would
+        // overwrite the user's real profiles.conf with the preview fixtures.
+        guard !isPreviewMode else { return }
         guard let index = profiles.firstIndex(where: { $0.name == activeProfileName }) else {
             return
         }
@@ -4548,20 +6376,45 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         menu.addItem(header)
         menu.addItem(.separator())
 
-        for profile in profiles {
-            let item = NSMenuItem(
-                title: profile.name,
-                action: #selector(profileMenuItemSelected(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = profile.name
-            item.state = profile.name == activeProfileName ? .on : .off
-            item.toolTip = "\(profile.tabs.count) tab(s)"
-            menu.addItem(item)
-        }
+        // Local workspaces and chat accounts are different kinds of profile, so the
+        // menu lists them in two sections instead of one mixed run of names.
+        addProfileSection(
+            title: "Local profiles",
+            profiles: profiles.filter { !$0.isIm },
+            to: menu
+        )
+        addProfileSection(
+            title: "Chat profiles",
+            profiles: profiles.filter { $0.isIm },
+            to: menu
+        )
 
         menu.addItem(.separator())
+
+        // Chat messages are only ever counted, so they need a deliberate way out
+        // of the queue. Neither item touches the prompt box or the running turn.
+        let unread = imUnreadCount(activeProfileName)
+        if unread > 0 {
+            let copy = NSMenuItem(
+                title: "Copy Newest Chat Message",
+                action: #selector(copyNewestChatMessage),
+                keyEquivalent: ""
+            )
+            copy.target = self
+            copy.toolTip = "Put the newest unread chat message on the clipboard"
+            menu.addItem(copy)
+
+            let clear = NSMenuItem(
+                title: "Clear Chat Messages (\(unread))",
+                action: #selector(clearChatMessages),
+                keyEquivalent: ""
+            )
+            clear.target = self
+            clear.toolTip = "Drop the queued chat messages for this profile"
+            menu.addItem(clear)
+            menu.addItem(.separator())
+        }
+
         let new = NSMenuItem(
             title: "New Profile…",
             action: #selector(newProfile),
@@ -4569,6 +6422,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         )
         new.target = self
         menu.addItem(new)
+
+        let newIm = NSMenuItem(
+            title: "New IM Profile…",
+            action: #selector(newImProfile),
+            keyEquivalent: ""
+        )
+        newIm.target = self
+        newIm.toolTip = "Configure a chat CLI and the account it should use"
+        menu.addItem(newIm)
 
         let rename = NSMenuItem(
             title: "Rename Profile…",
@@ -4588,9 +6450,87 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         menu.addItem(delete)
 
         profilePopup.menu = menu
-        profilePopup.title = activeProfileName
-        profilePopup.toolTip = "Profile: \(activeProfileName) — its tabs are shown to the right"
+        // The button carries the chat marker; the menu itself is split into
+        // sections, so the items do not need one.
+        profilePopup.title = activeProfileIsIm ? "💬 \(activeProfileName)" : activeProfileName
+        var tooltip = "Profile: \(activeProfileName) — its tabs are shown to the right"
+        if let im = profiles.first(where: { $0.name == activeProfileName })?.im {
+            tooltip += "\n\(im.providerDisplayName) · \(im.cliPath)"
+            tooltip += "\nAccount: \(im.accountDescription)"
+            tooltip += "\n\(imStreamStatusLine(for: activeProfileName, account: im))"
+            let unread = imUnreadCount(activeProfileName)
+            if unread > 0 {
+                tooltip += "\n\(unread) unread message(s)"
+                if let newest = imInbox[activeProfileName]?.last {
+                    let line = newest
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    tooltip += "\nNewest: “\(line.prefix(60))”"
+                }
+            }
+        }
+        profilePopup.toolTip = tooltip
         updateStatusItem()
+    }
+
+    /// One section of the profile menu: a disabled heading plus its profiles. An
+    /// empty section adds nothing, so a workspace-only setup has no "Chat" heading.
+    private func addProfileSection(
+        title: String,
+        profiles section: [OverlayProfile],
+        to menu: NSMenu
+    ) {
+        guard !section.isEmpty else { return }
+        menu.addItem(profileSectionHeader(title))
+
+        for profile in section {
+            let unread = imUnreadCount(profile.name)
+            let item = NSMenuItem(
+                title: unread > 0 ? "\(profile.name) (\(unread))" : profile.name,
+                action: #selector(profileMenuItemSelected(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = profile.name
+            item.state = profile.name == activeProfileName ? .on : .off
+
+            if let im = profile.im {
+                var lines = [
+                    "\(im.providerDisplayName) · \(im.cliPath)",
+                    "Account: \(im.accountDescription)",
+                    imStreamStatusLine(for: profile.name, account: im),
+                ]
+                if unread > 0 {
+                    lines.append("\(unread) unread message(s)")
+                    if let newest = imInbox[profile.name]?.last {
+                        let line = newest
+                            .replacingOccurrences(of: "\n", with: " ")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        lines.append("Newest: “\(line.prefix(60))”")
+                    }
+                }
+                lines.append("\(profile.tabs.count) tab(s)")
+                item.toolTip = lines.joined(separator: "\n")
+            } else {
+                item.toolTip = "\(profile.tabs.count) tab(s)"
+            }
+            menu.addItem(item)
+        }
+    }
+
+    /// Small, non-selectable heading. Attributed so it reads as a label rather than
+    /// an item the user is expected to click.
+    private func profileSectionHeader(_ title: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.attributedTitle = NSAttributedString(
+            string: title.uppercased(),
+            attributes: [
+                .font: Theme.font(10, .semibold),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        )
+        item.isEnabled = false
+        return item
     }
 
     @objc private func profileMenuItemSelected(_ sender: NSMenuItem) {
@@ -4681,6 +6621,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         saveOpenTabs()
         layoutViews()
         focusOverlay()
+        // First selection starts the streamer; later selections find it running.
+        ensureImStreamer(for: activeProfileName, reason: "profile selected")
         debugLog("profile switched active=\(activeProfileName)")
     }
 
@@ -4742,6 +6684,54 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
     }
 
+    @objc private func newImProfile() {
+        if isMinimized { toggleMinimize() }
+
+        let editor = ImProfileEditor(existingNames: Set(profiles.map { $0.name }))
+        imProfileEditor = editor
+
+        let alert = NSAlert()
+        alert.messageText = "New IM Profile"
+        alert.informativeText =
+            "Choose the chat CLI and the account it should act as. "
+            + "Lark accounts already signed in to lark-cli are listed."
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
+        alert.accessoryView = editor.accessoryView
+        alert.window.initialFirstResponder = editor.initialFirstResponder
+        editor.alertWindow = alert.window
+        editor.onValidationChanged = { [weak alert] valid in
+            alert?.buttons.first?.isEnabled = valid
+        }
+        alert.buttons.first?.isEnabled = editor.isValidProfile
+
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            defer {
+                self.imProfileEditor = nil
+                self.focusOverlay()
+            }
+            guard response == .alertFirstButtonReturn else { return }
+            guard let profile = editor.validatedProfile() else {
+                self.showAlert(
+                    title: "Could not create IM profile",
+                    message: "Check the CLI path, user profile and profile name."
+                )
+                return
+            }
+
+            self.profiles.append(profile)
+            self.profileStore.save(active: self.activeProfileName, profiles: self.profiles)
+            self.switchProfile(to: profile.name)
+            if let im = profile.im {
+                debugLog(
+                    "im profile created name=\(profile.name) cli=\(im.cliPath) "
+                        + "user=\(im.userLabel) id=\(im.userID)"
+                )
+            }
+        }
+    }
+
     @objc private func renameProfile() {
         guard let index = profiles.firstIndex(where: { $0.name == activeProfileName }) else {
             return
@@ -4767,6 +6757,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 self.profileRuntime[name] = runtime
             }
             self.profileStore.save(active: name, profiles: self.profiles)
+            // The streamer hands the profile name to its child through the
+            // environment, so a rename gets a fresh child instead of one that
+            // still believes it belongs to the old profile.
+            self.renameImStreamer(from: oldName, to: name)
             self.rebuildProfileMenu()
         }
     }
@@ -4790,15 +6784,749 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn else { return }
 
+            let deleted = self.profiles[index].name
             self.profiles.remove(at: index)
             let next = self.profiles[min(index, self.profiles.count - 1)].name
             self.profileStore.save(active: next, profiles: self.profiles)
+            self.stopImStreamer(named: deleted)
             self.switchProfile(to: next, savingCurrent: false, discardingCurrent: true)
         }
     }
 
     private func displayPath(_ url: URL) -> String {
         (url.path as NSString).abbreviatingWithTildeInPath
+    }
+
+    // MARK: - IM event stream
+
+    /// Starts the profile's event streamer the first time that profile is
+    /// selected. A running streamer is reused and a dead one replaced.
+    ///
+    /// `lark-cli event consume` holds a subscription on the local event-bus
+    /// daemon, so a second copy of the same command would deliver every message
+    /// twice; that is why this never starts what is already running (and why the
+    /// start is not tied to the profile becoming visible again).
+    private func ensureImStreamer(for name: String, reason: String) {
+        guard mode == .selfHost, !isPreviewMode else { return }
+        guard let account = profiles.first(where: { $0.name == name })?.im else { return }
+        // No default for this provider and nothing configured: say so in the log
+        // and leave the tooltip at "no event command configured" instead of
+        // reporting a launch failure.
+        guard !account.resolvedEventCommands.isEmpty else {
+            let why = account.isEventStreamDisabled ? "disabled" : "no event command"
+            debugLog("im stream skipped profile=\(name) reason=\(why)")
+            return
+        }
+
+        if let existing = imStreamers[name] {
+            // Any child still up is reused as-is; only missing ones are launched.
+            // Re-selecting the profile is therefore also the retry for a single
+            // dead subscription while its sibling kept running.
+            let before = existing.pids
+            existing.start()
+            if existing.pids != before {
+                debugLog(
+                    "im stream resumed profile=\(name) reason=\(reason) "
+                        + "pids=\(existing.pids)"
+                )
+                rebuildProfileMenu()
+                updateStatusItem()
+            }
+            return
+        }
+
+        let streamer = ImEventStreamer(profileName: name, account: account)
+        streamer.onEvent = { [weak self] event in
+            self?.handleImEvent(event, profile: name)
+        }
+        streamer.onExit = { [weak self] command, status in
+            guard let self else { return }
+            debugLog(
+                "im stream ended profile=\(name) status=\(status) command=\(command)"
+            )
+            self.rebuildProfileMenu()
+            self.updateStatusItem()
+            if name == self.activeProfileName {
+                self.flashStatus(status == 0 ? "IM STREAM CLOSED" : "IM STREAM EXITED", tone: .warn)
+            }
+        }
+        // Store before starting: `start()` can fail, and the tooltip should be
+        // able to say why instead of claiming the profile has no stream. The next
+        // selection replaces this entry and retries.
+        imStreamers[name] = streamer
+        let started = streamer.start()
+        debugLog(
+            "im stream \(started ? "started" : "failed") profile=\(name) "
+                + "reason=\(reason) pids=\(streamer.pids) commands=\(streamer.commands)"
+        )
+        if !started, name == activeProfileName {
+            flashStatus("IM STREAM FAILED", tone: .warn)
+        }
+        rebuildProfileMenu()
+        updateStatusItem()
+    }
+
+    /// Stops and forgets a profile's streamer and its pending messages. Used when
+    /// the profile is deleted or the app quits; switching profiles deliberately
+    /// leaves the streamer running.
+    private func stopImStreamer(named name: String) {
+        imStreamers.removeValue(forKey: name)?.stop()
+        imInbox.removeValue(forKey: name)
+    }
+
+    /// Moves a stream to the profile's new name. The child keeps the environment
+    /// it was launched with (the profile name there is informational), because
+    /// stopping and starting it would briefly run two subscribers and deliver
+    /// messages twice — the one thing the streamer must not do. A child that dies
+    /// later restarts under the new name.
+    private func renameImStreamer(from oldName: String, to name: String) {
+        if let queued = imInbox.removeValue(forKey: oldName) { imInbox[name] = queued }
+        if let streamer = imStreamers.removeValue(forKey: oldName) { imStreamers[name] = streamer }
+    }
+
+    /// Status line for the profile tooltip.
+    private func imStreamStatusLine(for name: String, account: ImAccount) -> String {
+        if let streamer = imStreamers[name] { return streamer.statusLine }
+        if account.isEventStreamDisabled { return "Stream: disabled (event = none)" }
+        if account.resolvedEventCommands.isEmpty {
+            return "Stream: no event command configured"
+        }
+        let count = account.resolvedEventCommands.count
+        return "Stream: \(count) subscriber(s), start when the profile is selected"
+    }
+
+    private func imUnreadCount(_ name: String) -> Int {
+        imInbox[name]?.count ?? 0
+    }
+
+    /// Routes one streamed event. The streamer is generic — any command that
+    /// prints NDJSON — so the record shape is duck-typed (see `ImEventPayload`).
+    private func handleImEvent(_ event: [String: Any], profile: String) {
+        let kind = ImEventPayload.kind(from: event)
+        debugLog("im event profile=\(profile) kind=\(kind)")
+
+        // The watchdog part: a chat the bot was just added to becomes a tab, so a
+        // new group is reachable without hand-editing profiles.conf.
+        if ImEventPayload.isGroupAddition(kind) {
+            addChatTab(from: event, profile: profile)
+            return
+        }
+
+        // A message bridge that echoes the account's own replies would feed the
+        // assistant its own output, so drop self-sent messages.
+        let ownUserID = profiles.first(where: { $0.name == profile })?.im?.userID ?? ""
+        let sender = ImEventPayload.senderID(from: event)
+        if !ownUserID.isEmpty, sender == ownUserID {
+            debugLog("im event profile=\(profile) kind=\(kind) skipped=self")
+            updateStatusItem()
+            return
+        }
+
+        // A message that starts a thread also creates its (empty) session; the
+        // message itself still goes to the inbox below.
+        if ImEventPayload.threadStart(from: event) != nil {
+            openThreadSession(from: event, profile: profile)
+        }
+
+        let text = ImEventPayload.messageText(from: event)
+        guard !text.isEmpty else {
+            // A lifecycle event with no body (ready, member left, reaction): the
+            // streamer already counted it, which is what proves the pipe is alive.
+            updateStatusItem()
+            return
+        }
+
+        enqueueImMessage(text, profile: profile)
+        updateStatusItem()
+    }
+
+    /// Creates the tab for a chat the bot was added to.
+    ///
+    /// A tab is a working directory, so the group gets a folder of its own —
+    /// `<root>/<group name>` — and pi starts there lazily when the tab is first
+    /// selected. An existing folder for the same chat is reused rather than
+    /// re-created, and the tab is added without stealing focus from whatever the
+    /// user is doing.
+    private func addChatTab(from event: [String: Any], profile: String) {
+        guard mode == .selfHost, !isPreviewMode else { return }
+        guard let info = ImEventPayload.chatAddition(from: event) else {
+            debugLog("im chat added profile=\(profile) without chat_id, ignored")
+            return
+        }
+        guard let folder = ensureChatFolder(
+            chatID: info.chatID,
+            name: info.name,
+            profile: profile
+        ) else { return }
+
+        if profile == activeProfileName {
+            flashStatus("NEW CHAT · \(folder.lastPathComponent)", tone: .ok)
+        }
+        updateStatusItem()
+    }
+
+    /// Resolves the folder a chat owns, creating it and its tab the first time the
+    /// chat is seen, and remembers the mapping so a later message event (which
+    /// carries only `chat_id`) can find it again.
+    @discardableResult
+    private func ensureChatFolder(chatID: String, name: String, profile: String) -> URL? {
+        guard mode == .selfHost, !isPreviewMode else { return nil }
+        guard let index = profiles.firstIndex(where: { $0.name == profile }) else { return nil }
+
+        // Known chat: the folder was created when the bot was added, possibly in an
+        // earlier run of the overlay.
+        if let known = imChats.chatFolder(profile: profile, chatID: chatID),
+           FileManager.default.fileExists(atPath: known.path) {
+            addChatTabIfMissing(known, profile: profile, index: index)
+            return known
+        }
+
+        let root = imRootDirectory(for: profiles[index])
+        // Without a name (a message event has only `chat_id`) the chat shares the
+        // profile's own folder rather than getting a folder full of chat ids.
+        let url = name.isEmpty
+            ? root
+            : root.appendingPathComponent(ImEventPayload.directoryName(for: name, chatID: chatID))
+
+        if url.path != root.path {
+            do {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            } catch {
+                debugLog("im chat mkdir failed path=\(url.path): \(error.localizedDescription)")
+                return nil
+            }
+        }
+        imChats.setChatFolder(url, profile: profile, chatID: chatID)
+        addChatTabIfMissing(url, profile: profile, index: index)
+        return url
+    }
+
+    /// Adds the tab for a chat folder unless the profile already has it. One tab per
+    /// folder: bot-added can arrive again (bot re-added), and the folder may already
+    /// be open.
+    private func addChatTabIfMissing(_ url: URL, profile: String, index: Int) {
+        // Same encoding `RpcTab.locationKey` uses, so the dedupe compares alike.
+        let key = TabLocationCodec.encode(host: nil, path: url.path)
+        let liveKeys = Set(
+            (profile == activeProfileName ? rpcTabs : (profileRuntime[profile]?.tabs ?? []))
+                .map { $0.locationKey }
+        )
+        if liveKeys.contains(key) || profiles[index].tabs.contains(where: { $0.path == key }) {
+            debugLog("im chat tab exists profile=\(profile) path=\(url.path)")
+            return
+        }
+
+        let tab = makeBlankTab()
+        tab.directory = url
+
+        if profile == activeProfileName {
+            rpcTabs.append(tab)
+            rebuildTabBar()
+            layoutViews()
+            saveOpenTabs()
+        } else {
+            // Parked profile: keep the tab in its runtime so it is there when the
+            // user switches back, and persist the path right away so a restart
+            // between now and then does not lose the group.
+            if var runtime = profileRuntime[profile] {
+                runtime.tabs.append(tab)
+                profileRuntime[profile] = runtime
+            }
+            profiles[index].tabs.append(ProfileTab(path: key, active: false, session: nil))
+            profileStore.save(active: activeProfileName, profiles: profiles)
+        }
+
+        debugLog(
+            "im chat tab added profile=\(profile) path=\(url.path) "
+                + "active=\(profile == activeProfileName)"
+        )
+    }
+
+    /// A message that starts a thread gets an empty session in its chat's folder,
+    /// named after the message, so the thread is pickable in the Sessions row before
+    /// anyone continues it. Nothing is sent to pi: the session stays empty until the
+    /// user opens it and writes.
+    private func openThreadSession(from event: [String: Any], profile: String) {
+        guard mode == .selfHost, !isPreviewMode else { return }
+        guard let thread = ImEventPayload.threadStart(from: event) else { return }
+
+        if let known = imChats.threadSession(
+            profile: profile,
+            chatID: thread.chatID,
+            threadID: thread.threadID
+        ) {
+            debugLog("im thread session exists profile=\(profile) path=\(known)")
+            return
+        }
+
+        guard let folder = ensureChatFolder(
+            chatID: thread.chatID,
+            name: thread.chatName,
+            profile: profile
+        ) else { return }
+
+        let title = ImEventPayload.sessionTitle(from: thread.text, threadID: thread.threadID)
+        guard let session = PiSessionStore.createEmptySession(in: folder, name: title) else {
+            debugLog("im thread session create failed profile=\(profile) folder=\(folder.path)")
+            return
+        }
+
+        imChats.setThreadSession(
+            session.path,
+            profile: profile,
+            chatID: thread.chatID,
+            threadID: thread.threadID
+        )
+        debugLog(
+            "im thread session created profile=\(profile) chat=\(thread.chatID) "
+                + "thread=\(thread.threadID) name=\(title) path=\(session.path)"
+        )
+
+        // The new file belongs in the Sessions row right away when that folder is
+        // the visible tab's folder.
+        if profile == activeProfileName, activeRpcTab?.directory?.path == folder.path {
+            refreshSessionRow()
+        }
+        if profile == activeProfileName {
+            flashStatus("NEW THREAD · \(String(title.prefix(24)))", tone: .ok)
+        }
+        updateStatusItem()
+    }
+
+    // MARK: Thread sync (IM profiles)
+
+    private enum ThreadSyncOutcome {
+        /// Threads were read from `chatID`; `created` sessions were added.
+        /// `more` means the channel has older messages the window did not reach.
+        case synced(chatID: String, created: Int, skipped: Int, messages: Int, more: Bool)
+        /// The folder is not bound to a channel yet: offer the bot's chats.
+        case needsChannel(chats: [(id: String, name: String)])
+        case failed(String)
+    }
+
+    /// IM profiles only: pull the channel's threads and give every thread that has
+    /// no session yet an empty one — the catch-up path for threads that started
+    /// while the overlay was not running (or before the event stream existed).
+    @objc private func syncChatThreads() {
+        guard mode == .selfHost else { return }
+        guard let account = profiles.first(where: { $0.name == activeProfileName })?.im else {
+            flashStatus("NOT AN IM PROFILE", tone: .warn)
+            return
+        }
+        guard account.provider.lowercased() == "lark" else {
+            flashStatus("SYNC NEEDS LARK", tone: .warn)
+            return
+        }
+        guard let tab = activeRpcTab, let directory = tab.directory else {
+            flashStatus("NO FOLDER", tone: .bad)
+            return
+        }
+        guard tab.remoteHost == nil else {
+            flashStatus("REMOTE FOLDER — NOT SUPPORTED", tone: .warn)
+            return
+        }
+        guard !syncInFlight else { return }
+
+        syncInFlight = true
+        syncThreadsButton.isEnabled = false
+        flashStatus("SYNCING THREADS…", tone: .ok)
+        let profile = activeProfileName
+        let folder = directory
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let outcome = self.readThreads(profile: profile, account: account, folder: folder)
+            DispatchQueue.main.async {
+                self.syncInFlight = false
+                self.syncThreadsButton.isEnabled = true
+                self.applyThreadSync(
+                    outcome,
+                    profile: profile,
+                    account: account,
+                    folder: folder
+                )
+            }
+        }
+    }
+
+    /// Runs on a background queue: resolve the channel, then read its messages and
+    /// collect the threads that are missing a session.
+    private func readThreads(
+        profile: String,
+        account: ImAccount,
+        folder: URL
+    ) -> ThreadSyncOutcome {
+        // The folder is normally already bound (bot added, or a thread arrived).
+        if let chatID = imChats.chatID(profile: profile, folder: folder) {
+            return fetchThreads(profile: profile, account: account, folder: folder, chatID: chatID)
+        }
+
+        guard case .success(let chats) = fetchChats(account: account) else {
+            return .failed("could not list the bot's chats")
+        }
+        // A folder created from a chat's name matches it without asking.
+        let wanted = folder.lastPathComponent.lowercased()
+        let matches = chats.filter { chat in
+            ImEventPayload.directoryName(for: chat.name, chatID: chat.id)
+                .lowercased() == wanted
+        }
+        if matches.count == 1 {
+            imChats.setChatFolder(folder, profile: profile, chatID: matches[0].id)
+            return fetchThreads(
+                profile: profile,
+                account: account,
+                folder: folder,
+                chatID: matches[0].id
+            )
+        }
+        return .needsChannel(chats: chats)
+    }
+
+    /// `chats` the bot is a member of, with a retry for the CLI's rate limiting.
+    private func fetchChats(account: ImAccount) -> Result<[(id: String, name: String)], Error> {
+        let command = imCommand(account, "im +chat-list --format json")
+        for attempt in 0..<3 {
+            let result = ImCLI.run(command)
+            if result.status == 0,
+               let json = imJSON(result.stdout),
+               let data = json["data"] as? [String: Any],
+               let raw = (data["chats"] ?? data["items"]) as? [[String: Any]] {
+                let chats = raw.compactMap { entry -> (id: String, name: String)? in
+                    guard let id = entry["chat_id"] as? String,
+                          let name = entry["name"] as? String,
+                          !name.isEmpty else { return nil }
+                    return (id, name)
+                }
+                debugLog("im sync chats count=\(chats.count)")
+                return .success(chats)
+            }
+            guard result.isRateLimited, attempt < 2 else {
+                debugLog("im sync chat-list failed status=\(result.status): \(result.stderr.prefix(200))")
+                return .failure(SyncError.message(result.stderr))
+            }
+            debugLog("im sync chat-list rate limited, retrying")
+            Thread.sleep(forTimeInterval: attempt == 0 ? 2 : 5)
+        }
+        return .failure(SyncError.message("rate limited"))
+    }
+
+    /// Messages scanned per press. A channel can hold years of history (the oldest
+    /// message in a busy one was from 2024), so one press looks at a bounded window
+    /// and takes only `syncThreadsPerPress` threads from it; the cursor below moves
+    /// on once that window is used up.
+    private static let syncPagesPerPress = 3
+
+    private func fetchThreads(
+        profile: String,
+        account: ImAccount,
+        folder: URL,
+        chatID: String
+    ) -> ThreadSyncOutcome {
+        var command = imCommand(
+            account,
+            "im +chat-messages-list --chat-id \(PiLauncher.shellQuote(chatID)) "
+                + "--order desc --format json --page-all --page-size 50 "
+                + "--page-limit \(Self.syncPagesPerPress) --page-delay 120"
+        )
+        // Continue where the last press stopped, so pressing again walks backwards
+        // through the channel instead of re-reading the same newest messages.
+        let cursor = imChats.chatCursor(profile: profile, chatID: chatID)
+        if let cursor, !cursor.isEmpty {
+            command += " --page-token \(PiLauncher.shellQuote(cursor))"
+        }
+
+        var messages: [[String: Any]] = []
+        var complete = true
+        var nextCursor = ""
+        var pages = 0
+        for attempt in 0..<3 {
+            // A deep window is many API calls; 60s covers a slow 400-message read.
+            let result = ImCLI.run(command, timeout: 60)
+            if result.status == 0,
+               let json = imJSON(result.stdout),
+               let data = json["data"] as? [String: Any],
+               let items = data["messages"] as? [[String: Any]] {
+                messages = items
+                if let meta = json["meta"] as? [String: Any],
+                   let pagination = meta["pagination"] as? [String: Any] {
+                    complete = pagination["complete"] as? Bool ?? true
+                    nextCursor = pagination["next_token"] as? String ?? ""
+                    pages = pagination["pages"] as? Int ?? 0
+                }
+                break
+            }
+            if result.isRateLimited, attempt < 2 {
+                debugLog("im sync messages rate limited, retrying")
+                Thread.sleep(forTimeInterval: attempt == 0 ? 2 : 5)
+                continue
+            }
+            debugLog("im sync messages failed status=\(result.status): \(result.stderr.prefix(200))")
+            return .failed(result.isRateLimited ? "rate limited" : "could not read the channel")
+        }
+
+        // One entry per thread: the first message of a thread is its root, and its
+        // text is the session name. Threads already mapped are skipped, unless the
+        // session file was deleted since.
+        var seen = Set<String>()
+        var pending: [(threadID: String, title: String)] = []
+        var skipped = 0
+        for message in messages {
+            guard let threadID = message["thread_id"] as? String, !threadID.isEmpty,
+                  seen.insert(threadID).inserted else { continue }
+            if let existing = imChats.threadSession(
+                profile: profile,
+                chatID: chatID,
+                threadID: threadID
+            ), FileManager.default.fileExists(atPath: existing) {
+                skipped += 1
+                continue
+            }
+            let text = (message["content"] as? String) ?? ""
+            pending.append((threadID, ImEventPayload.sessionTitle(from: text, threadID: threadID)))
+        }
+
+        // Newest first: `pending` follows the channel order, so a small budget
+        // always takes the most recent threads.
+        let limit = account.syncThreadsPerPress
+        let taking = Array(pending.prefix(limit))
+        var written: [(threadID: String, path: String)] = []
+        for thread in taking {
+            guard let session = PiSessionStore.createEmptySession(in: folder, name: thread.title) else {
+                continue
+            }
+            written.append((thread.threadID, session.path))
+        }
+        imChats.setThreadSessions(written, profile: profile, chatID: chatID)
+
+        // The cursor only advances once this window has nothing left to give:
+        // stopping early on the budget must not skip the threads that were not
+        // taken yet — the next press re-reads the same window and takes the next
+        // chunk. A window that reached the oldest message clears the cursor so the
+        // following press starts at the newest message again.
+        let windowExhausted = pending.count <= taking.count
+        let more = !windowExhausted || (!complete && !nextCursor.isEmpty)
+        imChats.setChatCursor(
+            windowExhausted && !complete ? nextCursor : "",
+            profile: profile,
+            chatID: chatID
+        )
+
+        debugLog(
+            "im sync profile=\(profile) chat=\(chatID) folder=\(folder.path) "
+                + "pages=\(pages) messages=\(messages.count) threads=\(pending.count) "
+                + "limit=\(limit) created=\(written.count) skipped=\(skipped) "
+                + "complete=\(complete) more=\(more)"
+        )
+        return .synced(
+            chatID: chatID,
+            created: written.count,
+            skipped: skipped,
+            messages: messages.count,
+            more: more
+        )
+    }
+
+    /// Main queue: report the result, or ask which channel this folder belongs to.
+    private func applyThreadSync(
+        _ outcome: ThreadSyncOutcome,
+        profile: String,
+        account: ImAccount,
+        folder: URL
+    ) {
+        switch outcome {
+        case .synced(_, let created, let skipped, let messages, let more):
+            // Say when the window stopped short: "only the last N threads" is what
+            // a truncated read looks like from the outside.
+            let suffix = more ? " · OLDER REMAIN" : ""
+            if created > 0 {
+                flashStatus("SYNCED \(created) THREAD\(created == 1 ? "" : "S")\(suffix)", tone: .ok)
+            } else if more {
+                flashStatus("NEXT ⟳ GOES DEEPER", tone: .ok)
+            } else if skipped > 0 {
+                flashStatus("NO NEW THREADS\(messages == 0 ? "" : " · \(skipped) SEEN")", tone: .ok)
+            } else {
+                flashStatus("NO THREADS IN CHANNEL", tone: .ok)
+            }
+            if profile == activeProfileName, activeRpcTab?.directory?.path == folder.path {
+                refreshSessionRow()
+            }
+            updateStatusItem()
+
+        case .needsChannel(let chats):
+            guard profile == activeProfileName else { return }
+            if chats.isEmpty {
+                flashStatus("NO CHANNELS", tone: .warn)
+                return
+            }
+            flashStatus("PICK THE CHANNEL", tone: .ok)
+            let menu = NSMenu()
+            let header = NSMenuItem(title: "Channel for this folder", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            menu.addItem(.separator())
+            for chat in chats {
+                let item = NSMenuItem(
+                    title: chat.name,
+                    action: #selector(channelPicked(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = ChannelChoice(
+                    chatID: chat.id,
+                    name: chat.name,
+                    profile: profile,
+                    folder: folder
+                )
+                item.toolTip = chat.id
+                menu.addItem(item)
+            }
+            menu.popUp(
+                positioning: nil,
+                at: NSPoint(
+                    x: syncThreadsButton.bounds.midX,
+                    y: syncThreadsButton.bounds.minY
+                ),
+                in: syncThreadsButton
+            )
+
+        case .failed(let message):
+            debugLog("im sync failed profile=\(profile): \(message)")
+            flashStatus("SYNC FAILED", tone: .bad)
+        }
+    }
+
+    private final class ChannelChoice: NSObject {
+        let chatID: String
+        let name: String
+        let profile: String
+        let folder: URL
+
+        init(chatID: String, name: String, profile: String, folder: URL) {
+            self.chatID = chatID
+            self.name = name
+            self.profile = profile
+            self.folder = folder
+        }
+    }
+
+    /// Binds a folder to the channel the user picked, then syncs it.
+    @objc private func channelPicked(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? ChannelChoice else { return }
+        imChats.setChatFolder(choice.folder, profile: choice.profile, chatID: choice.chatID)
+        debugLog(
+            "im sync channel bound profile=\(choice.profile) chat=\(choice.chatID) "
+                + "name=\(choice.name) folder=\(choice.folder.path)"
+        )
+        // Reuse the button's own path so the retry, retry-on-429 and reporting
+        // logic stays in one place.
+        syncChatThreads()
+    }
+
+    private enum SyncError: LocalizedError {
+        case message(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .message(let text): return text
+            }
+        }
+    }
+
+    /// `<cli> <args> --as bot --profile <app>`, the identity every IM event key uses.
+    private func imCommand(_ account: ImAccount, _ arguments: String) -> String {
+        let cli = account.cliPath.isEmpty ? "lark-cli" : account.cliPath
+        var parts = [PiLauncher.shellQuote(cli), arguments, "--as bot"]
+        if !account.appName.isEmpty {
+            parts.append("--profile \(PiLauncher.shellQuote(account.appName))")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private func imJSON(_ text: String) -> [String: Any]? {
+        // lark-cli prints warnings on stdout before the JSON document.
+        guard let start = text.firstIndex(of: "{") else { return nil }
+        guard let data = String(text[start...]).data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// Folder that a new chat's tab is created in: the profile's `root`, else the
+    /// folder of its first tab, so groups land in the same workspace as the rest
+    /// of the profile instead of somewhere unrelated.
+    private func imRootDirectory(for profile: OverlayProfile) -> URL {
+        if let root = profile.im?.rootPath
+            .trimmingCharacters(in: .whitespacesAndNewlines), !root.isEmpty {
+            return URL(fileURLWithPath: (root as NSString).expandingTildeInPath)
+        }
+
+        let tabs = profile.name == activeProfileName
+            ? rpcTabs
+            : (profileRuntime[profile.name]?.tabs ?? [])
+        if let directory = tabs.compactMap({ $0.directory }).first {
+            return directory
+        }
+        for entry in profile.tabs {
+            let location = TabLocationCodec.decode(entry.path)
+            // A remote tab's path is on the other machine; never create folders for it.
+            if location.host == nil, !location.path.isEmpty {
+                return URL(fileURLWithPath: location.path)
+            }
+        }
+
+        let provider = profile.im?.providerDisplayName ?? "IM"
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("\(provider) chats")
+    }
+
+    /// Queues an incoming chat message and counts it as unread.
+    ///
+    /// The prompt box is deliberately left alone: a chat message must never look
+    /// like something the user typed. The queue is only a badge (✉ n) plus the
+    /// newest line in the tooltip, and the profile menu's **Copy newest chat
+    /// message** is the only way a message reaches the box — pasted by hand.
+    private func enqueueImMessage(_ text: String, profile: String) {
+        var queue = imInbox[profile] ?? []
+        queue.append(text)
+        // A busy group would otherwise grow the queue without bound while the
+        // profile is parked. Keep the newest and say what was dropped.
+        if queue.count > 20 {
+            let dropped = queue.count - 20
+            queue.removeFirst(dropped)
+            debugLog("im inbox trimmed profile=\(profile) dropped=\(dropped)")
+        }
+        imInbox[profile] = queue
+        debugLog("im message received profile=\(profile) unread=\(queue.count) chars=\(text.count)")
+        if profile == activeProfileName {
+            flashStatus("IM MESSAGE · \(queue.count)", tone: .ok)
+        }
+        rebuildProfileMenu()
+        updateStatusItem()
+    }
+
+    /// Puts the newest unread chat message on the pasteboard without touching the
+    /// prompt box or the running turn.
+    @objc private func copyNewestChatMessage() {
+        guard let newest = imInbox[activeProfileName]?.last else {
+            flashStatus("NO CHAT MESSAGE", tone: .warn)
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(newest, forType: .string)
+        imInbox[activeProfileName]?.removeLast()
+        if imInbox[activeProfileName]?.isEmpty == true {
+            imInbox.removeValue(forKey: activeProfileName)
+        }
+        debugLog("im message copied profile=\(activeProfileName) chars=\(newest.count)")
+        flashStatus("CHAT MESSAGE COPIED", tone: .ok)
+        rebuildProfileMenu()
+        updateStatusItem()
+    }
+
+    @objc private func clearChatMessages() {
+        guard imInbox.removeValue(forKey: activeProfileName) != nil else { return }
+        debugLog("im messages cleared profile=\(activeProfileName)")
+        flashStatus("CHAT MESSAGES CLEARED", tone: .ok)
+        rebuildProfileMenu()
+        updateStatusItem()
     }
 
     // MARK: - Menu bar status item
@@ -4909,22 +7637,39 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         if mode == .selfHost {
             menu.addItem(.separator())
-            let heading = NSMenuItem(title: "Profiles", action: nil, keyEquivalent: "")
-            heading.isEnabled = false
-            menu.addItem(heading)
+            let restart = NSMenuItem(
+                title: "Restart Overlay",
+                action: #selector(statusRestartOverlay),
+                keyEquivalent: ""
+            )
+            restart.target = self
+            restart.toolTip = "Relaunch the overlay window; tabs and sessions come back from profiles.conf"
+            menu.addItem(restart)
 
-            for row in rows {
-                let item = NSMenuItem(
-                    title: row.name,
-                    action: #selector(statusProfileSelected(_:)),
-                    keyEquivalent: ""
-                )
-                item.target = self
-                item.representedObject = row.name
-                item.state = row.name == activeProfileName ? .on : .off
-                item.attributedTitle = profileStatusTitle(name: row.name, tabs: row.tabs)
-                item.submenu = statusTabMenu(profile: row.name, tabs: row.tabs)
-                menu.addItem(item)
+            menu.addItem(.separator())
+            // Same two sections as the profile dropdown: workspaces, then chats.
+            let local = rows.filter { row in
+                profiles.first(where: { $0.name == row.name })?.isIm != true
+            }
+            let chats = rows.filter { row in
+                profiles.first(where: { $0.name == row.name })?.isIm == true
+            }
+            for (title, section) in [("Local profiles", local), ("Chat profiles", chats)] {
+                guard !section.isEmpty else { continue }
+                menu.addItem(profileSectionHeader(title))
+                for row in section {
+                    let item = NSMenuItem(
+                        title: row.name,
+                        action: #selector(statusProfileSelected(_:)),
+                        keyEquivalent: ""
+                    )
+                    item.target = self
+                    item.representedObject = row.name
+                    item.state = row.name == activeProfileName ? .on : .off
+                    item.attributedTitle = profileStatusTitle(name: row.name, tabs: row.tabs)
+                    item.submenu = statusTabMenu(profile: row.name, tabs: row.tabs)
+                    menu.addItem(item)
+                }
             }
         }
 
@@ -4942,8 +7687,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     private func profileStatusTitle(name: String, tabs: [RpcTab]) -> NSAttributedString {
         let title = NSMutableAttributedString(
             string: name,
-            attributes: [.foregroundColor: NSColor.labelColor]
+            attributes: [.foregroundColor: NSColor.labelColor, .font: Theme.font(13)]
         )
+        let unread = imUnreadCount(name)
+        if unread > 0 {
+            title.append(NSAttributedString(
+                string: "  ✉ \(unread)",
+                attributes: [.foregroundColor: NSColor.systemBlue]
+            ))
+        }
         let processing = tabs.filter { $0.status == .processing }.count
         let done = tabs.filter { $0.status == .done }.count
         if processing > 0 {
@@ -5036,6 +7788,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         focusOverlay()
+    }
+
+    @objc private func statusRestartOverlay() {
+        restartOverlayUI()
     }
 
     @objc private func statusProfileSelected(_ sender: NSMenuItem) {
@@ -7354,6 +10110,53 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
     }
 
+    /// Relaunch the overlay itself from the menu-bar status item. Sessions are
+    /// already mirrored into profiles.conf, so the new process restores the tab
+    /// strip and resumes each tab's conversation. Refuses while a turn or a
+    /// compaction runs because quitting stops the RPC children mid-turn.
+    private func restartOverlayUI() {
+        guard !isProcessingActive else {
+            flashStatus("BUSY — CANNOT RESTART", tone: .warn)
+            return
+        }
+
+        // An installed overlay lives in PiOverlay.app: let LaunchServices start a
+        // fresh instance so the bundle (binary, extension, notifier) is used. A
+        // bare `make` build re-execs itself with the arguments it was given.
+        let bundle = Bundle.main.bundleURL
+        if bundle.pathExtension == "app" {
+            NSWorkspace.shared.openApplication(
+                at: bundle,
+                configuration: NSWorkspace.OpenConfiguration()
+            ) { _, error in
+                guard error == nil else {
+                    debugLog("restart overlay failed: \(error?.localizedDescription ?? "unknown")")
+                    DispatchQueue.main.async {
+                        self.flashStatus("RESTART FAILED", tone: .bad)
+                    }
+                    return
+                }
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+            return
+        }
+
+        let executable = URL(fileURLWithPath: Bundle.main.executablePath
+            ?? CommandLine.arguments[0])
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = Array(CommandLine.arguments.dropFirst())
+        do {
+            try process.run()
+        } catch {
+            debugLog("restart overlay failed: \(error.localizedDescription)")
+            flashStatus("RESTART FAILED", tone: .bad)
+            return
+        }
+        debugLog("restart overlay pid=\(process.processIdentifier) exec=\(executable.path)")
+        NSApp.terminate(nil)
+    }
+
     @objc private func restartActiveSession() {
         guard mode == .selfHost,
               let tab = activeRpcTab,
@@ -7495,6 +10298,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             }
         }
         profileRuntime.removeAll()
+        // The chat streamers outlive profile switches by design, so quit is the
+        // one place that has to take them down.
+        for streamer in imStreamers.values { streamer.stop() }
+        imStreamers.removeAll()
+        imInbox.removeAll()
         pendingSessions.removeAll()
         dialogQueue.removeAll()
     }
@@ -8127,6 +10935,80 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         return label
     }
 
+    /// `/trust`, `/untrust`: save a project-trust decision for the active tab's
+    /// folder. RPC mode cannot show pi's interactive trust prompt, so without a
+    /// saved decision the project's `.pi` settings, MCP servers, extensions, skills
+    /// and system-prompt files are skipped.
+    ///
+    /// The decision lives in pi's own trust store, so it applies to every pi process
+    /// started in that folder, not just this overlay. Project resources are read at
+    /// launch, so the tab's pi child is restarted (like `/reload`) when it is idle;
+    /// a busy tab keeps the decision for its next launch.
+    private func handleTrustCommand(_ text: String) -> Bool {
+        guard mode == .selfHost else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trusted: Bool
+        switch trimmed {
+        case "/trust": trusted = true
+        case "/untrust": trusted = false
+        default: return false
+        }
+
+        // A local command: never send it to pi as a prompt.
+        keyTape.setText("")
+        rawText = ""
+        tape.removeAll()
+
+        guard let tab = activeRpcTab, let directory = tab.directory else {
+            flashStatus("NO FOLDER", tone: .bad)
+            return true
+        }
+        if let host = tab.remoteHost {
+            // The store the decision belongs in lives on the other machine.
+            debugLog("trust refused tab=\(tabTitle(tab)) host=\(host.display)")
+            flashStatus("REMOTE FOLDER — TRUST ON THE HOST", tone: .warn)
+            return true
+        }
+
+        do {
+            try PiTrustStore.set(trusted, for: directory)
+        } catch {
+            debugLog("trust write failed: \(error.localizedDescription)")
+            flashStatus("TRUST WRITE FAILED", tone: .bad)
+            return true
+        }
+
+        let resources = PiTrustStore.projectResources(in: directory)
+        debugLog(
+            "trust saved dir=\(directory.path) key=\(PiTrustStore.key(for: directory)) "
+                + "trusted=\(trusted) resources=\(resources.count) [\(resources.joined(separator: ","))]"
+        )
+
+        // Same guard as `/reload`: restarting mid-turn would abort it. Project
+        // resources are read at launch, so a live idle child has to be restarted;
+        // otherwise the decision simply applies to whatever starts next.
+        let session = tab.session
+        let canReload = session?.isRunning == true
+            && !(session?.isStreaming ?? false)
+            && tab.status != .processing
+            && !tab.isCompacting
+        if canReload {
+            reloadActivePiProcess()
+        }
+
+        var parts = [trusted ? "TRUSTED" : "NOT TRUSTED"]
+        if trusted, resources.isEmpty { parts.append("NO .PI RESOURCES") }
+        if canReload {
+            parts.append("RELOADING PI")
+        } else if session == nil {
+            parts.append("APPLIES WHEN PI STARTS")
+        } else {
+            parts.append("SAVED — APPLIES NEXT RELOAD")
+        }
+        flashStatus(parts.joined(separator: " · "), tone: trusted ? .ok : .warn)
+        return true
+    }
+
     private func reloadActivePiProcess() {
         guard mode == .selfHost,
               let tab = activeRpcTab,
@@ -8294,6 +11176,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if query.isEmpty || "reload".hasPrefix(query) {
             candidates.append(.reload)
         }
+        if query.isEmpty || "trust".hasPrefix(query) {
+            candidates.append(.trust)
+        }
         if query.isEmpty || "compact".hasPrefix(query) {
             candidates.append(.compact)
         }
@@ -8362,6 +11247,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
         if command.action == .reloadPi {
             keyTape.setText("/reload")
+            rawText = keyTape.text
+            sendPrompt()
+            return
+        }
+        if command.action == .trustProject {
+            // The handler in sendPrompt saves the decision and reloads pi.
+            keyTape.setText("/" + command.name)
             rawText = keyTape.text
             sendPrompt()
             return
@@ -8986,7 +11878,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let hiddenViews: [NSView] = [
             tabBar, statusLabel, targetLabel, terminalTitleLabel,
             directoryPopup, modelPopup, modelRefreshButton, thinkingPopup, pidLabel, sessionIcon, sessionLabel,
-            sessionPopup, newSessionButton, headerDivider,
+            sessionPopup, newSessionButton, syncThreadsButton, headerDivider,
             responseButton, responseDivider, queryPopup, thinkingButton, responseWebView,
             responseCopyButton, responseDownloadButton, responseExpandButton,
             footerView, terminalButton, panelButton, hideButton, compactButton,
@@ -9277,8 +12169,21 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             sessionIcon.frame = NSRect(x: 18, y: sessionRowY + 9, width: 18, height: 18)
             sessionLabel.frame = NSRect(x: 42, y: sessionRowY + 9, width: 70, height: 18)
             let plusSize: CGFloat = 34
+            // The sync button only exists for IM profiles, so "+" keeps the right
+            // edge when it is hidden.
+            syncThreadsButton.isHidden = !activeProfileIsIm
+            var rightEdge = width - 16
+            if activeProfileIsIm {
+                syncThreadsButton.frame = NSRect(
+                    x: rightEdge - plusSize,
+                    y: sessionRowY,
+                    width: plusSize,
+                    height: plusSize
+                )
+                rightEdge = syncThreadsButton.frame.minX - 6
+            }
             newSessionButton.frame = NSRect(
-                x: width - 16 - plusSize,
+                x: rightEdge - plusSize,
                 y: sessionRowY,
                 width: plusSize,
                 height: plusSize
@@ -9426,6 +12331,20 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         copySelectionFromResponse(webView)
     }
 
+    /// Dev-only: press the thread-sync button, triggered by PI_OVERLAY_TEST_SYNC.
+    func syncThreadsForTesting() {
+        syncChatThreads()
+    }
+
+    /// Switches away from the active profile and back, which is what a first
+    /// selection of an IM profile looks like. Dev-only, triggered by
+    /// PI_OVERLAY_TEST_PROFILE_SWITCH.
+    func switchProfileForTesting(away name: String) {
+        let active = activeProfileName
+        switchProfile(to: name)
+        switchProfile(to: active)
+    }
+
     func sendPromptForTesting(_ text: String) {
         if ProcessInfo.processInfo.environment["PI_OVERLAY_TEST_THINKING"] == "1",
            let tab = activeRpcTab {
@@ -9510,12 +12429,27 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         sessionQueries = tab.queries
         selectedQueryID = nil
 
-        let profileMenu = NSMenu()
-        let profileHeader = NSMenuItem(title: "localllm", action: nil, keyEquivalent: "")
-        profileMenu.addItem(profileHeader)
-        profilePopup.menu = profileMenu
-        profilePopup.title = "localllm"
-        activeProfileName = "localllm"
+        profiles = [
+            OverlayProfile(name: "localllm", tabs: []),
+            OverlayProfile(
+                name: "Lark · jr · Abdul Mateen",
+                tabs: [],
+                im: ImAccount(
+                    provider: "lark",
+                    cliPath: "/opt/homebrew/bin/lark-cli",
+                    userID: "ou_9c918415b28295dbb9fe6bf12a098722",
+                    userLabel: "Abdul Mateen",
+                    appID: "cli_aa0cc4d0a539deef",
+                    appName: "jr"
+                )
+            ),
+        ]
+        // PI_OVERLAY_PREVIEW_IM=1 renders the IM profile as the active one, which is
+        // the only way to see the session row's thread-sync button.
+        activeProfileName = ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_IM"] == "1"
+            ? "Lark · jr · Abdul Mateen"
+            : "localllm"
+        rebuildProfileMenu()
         responseText = tab.responseText
         responseExpanded = ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_RESPONSE"] == "1"
         responseUserCollapsed = !responseExpanded
@@ -9877,6 +12811,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
         if handleSessionNameCommand(chunk) { return }
         if handleReloadCommand(chunk) { return }
+        if handleTrustCommand(chunk) { return }
         if handleCompactCommand(chunk) { return }
 
         // The command handlers above still run while compacting, but nothing else may
@@ -9939,6 +12874,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["PI_OVERLAY_TEST_COPY"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 self.controller.copyResponseForTesting()
+            }
+        }
+        if ProcessInfo.processInfo.environment["PI_OVERLAY_TEST_SYNC"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                self.controller.syncThreadsForTesting()
+            }
+        }
+        if let away = ProcessInfo.processInfo.environment["PI_OVERLAY_TEST_PROFILE_SWITCH"],
+           !away.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                self.controller.switchProfileForTesting(away: away)
             }
         }
         controller.installStatusItem()
