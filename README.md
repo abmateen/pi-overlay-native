@@ -84,8 +84,11 @@ move it.
 - `pi 42165` is the live RPC child PID for the active tab.
 - The **Sessions** row is a dropdown listing the saved conversations for the
   active tab's directory, newest first. Entries show the session name (or the
-  first user message) plus a timestamp; the current session is checked. Pick one
-  to resume it in the active tab. **⟳** next to it appears only for IM profiles and
+  first user message when the session has none) plus a timestamp; the current
+  session is checked. Pick one to resume it in the active tab — pi loads it in the
+  running child, so this is a `switch_session` RPC call, not a restart. The name is
+  read from the whole session file, so a session renamed halfway through a long
+  conversation still shows its name rather than falling back to the first prompt. **⟳** next to it appears only for IM profiles and
   syncs threads from the bound channel.
 - The Chrome-style tab strip at the top shows one tab per independent pi RPC
   session. `●` means processing (red), `✓` done (green), `!` exited. **×** closes
@@ -902,8 +905,11 @@ unread queue as usual.
   (see pi's `docs/session-format.md`), in
   `~/.pi/agent/sessions/--<folder>--/<timestamp>_<id>.jsonl`. `pi --mode rpc
   --session <file>` opens it and reports `messageCount: 0` with that name.
-- Name: the first line of the message, cut to 48 characters; a thread with no text
-  (an image or a file) is named `Thread <last 6 of the thread id>`.
+- Name: what the first message says, cleaned for a label — mentions (`@_user_1`,
+  `@Name`) are dropped, rich-message markup becomes `[file]`/`[image]` (or the
+  file's own name when it has one), HTML and entities are stripped, whitespace is
+  collapsed, and the result is cut to 60 characters at a word boundary. A thread
+  with nothing usable is named `Thread <last 6 of the thread id>`.
 - The chat is resolved through the persisted map below, so a thread in a chat that
   was discovered by `bot_added` earlier — even in a previous run — lands in that
   chat's folder. An unknown chat without a name shares the profile's own folder

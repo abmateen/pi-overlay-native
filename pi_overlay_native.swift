@@ -2544,7 +2544,13 @@ enum ImEventPayload {
     /// (`root_id` == `thread_id`, or `root_id` == the message's own id).
     static func threadStart(
         from event: [String: Any]
-    ) -> (chatID: String, threadID: String, chatName: String, text: String)? {
+    ) -> (
+        chatID: String,
+        threadID: String,
+        chatName: String,
+        text: String,
+        mentions: [String]
+    )? {
         let threadID = string(["thread_id"], in: event)
         guard !threadID.isEmpty else { return nil }
         let chatID = string(["chat_id"], in: event)
@@ -2558,23 +2564,95 @@ enum ImEventPayload {
             chatID,
             threadID,
             string(["chat_name", "chat_title"], in: event),
-            messageText(from: event)
+            messageText(from: event),
+            mentionNames(from: event)
         )
     }
 
-    /// Session display name for a thread: its first line, or the thread id when the
-    /// first message has no text (an image-only thread still gets a named session).
-    static func sessionTitle(from text: String, threadID: String) -> String {
-        let firstLine = text
-            .split(whereSeparator: { $0.isNewline })
-            .first
-            .map(String.init) ?? text
-        let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
+    /// `@`-prefixed spellings of the event's mentions. Lark renders them either as
+    /// the raw key (`@_user_1`) or already resolved (`@Ying Cong Seah`), and both
+    /// are noise in a session name.
+    static func mentionNames(from event: [String: Any]) -> [String] {
+        var names: [String] = []
+        for source in [event, body(from: event) ?? [:]] {
+            guard let mentions = source["mentions"] as? [[String: Any]] else { continue }
+            for mention in mentions {
+                if let key = mention["key"] as? String, !key.isEmpty { names.append(key) }
+                if let name = mention["name"] as? String, !name.isEmpty { names.append(name) }
+            }
+        }
+        return names
+    }
+
+    /// Session display name for a thread: what the first message says, cleaned for
+    /// a filename-sized label, or the thread id when nothing usable is left.
+    ///
+    /// Lark hands `content` over already rendered, which means markup — `<file
+    /// key="…">`, `<calendar_share …>`, `<p>` — plus mentions inlined as `@_user_1`
+    /// or `@Ying Cong Seah`. Pasting that straight into a session name is what made
+    /// synced titles look malformed, so tags become `[file]`-style labels, HTML is
+    /// stripped, entities are decoded and mentions are dropped.
+    static func sessionTitle(
+        from text: String,
+        mentions: [String] = [],
+        threadID: String
+    ) -> String {
+        var value = text
+
+        value = value.replacingOccurrences(
+            of: "(?s)<at\\b[^>]*>.*?</at>",
+            with: " ",
+            options: .regularExpression
+        )
+        for mention in mentions where !mention.isEmpty {
+            value = value.replacingOccurrences(of: "@" + mention, with: " ", options: .literal)
+            value = value.replacingOccurrences(of: mention, with: " ", options: .literal)
+        }
+        value = value.replacingOccurrences(of: "@_user_\\d+", with: " ", options: .regularExpression)
+        value = value.replacingOccurrences(of: "@_all", with: " ", options: .literal)
+
+        // Rich message placeholders keep a readable word so an attachment-only
+        // message is still identifiable. A file that carries its name reads better
+        // than "[file]".
+        value = value.replacingOccurrences(
+            of: #"<(file|image|audio|video|media|sticker)\b[^>]*\bname="([^"]+)"[^>]*>"#,
+            with: " $2 ",
+            options: .regularExpression
+        )
+        for label in ["file", "image", "audio", "video", "media", "sticker"] {
+            value = value.replacingOccurrences(
+                of: "<\(label)\\b[^>]*>",
+                with: " [\(label)] ",
+                options: .regularExpression
+            )
+        }
+        value = value.replacingOccurrences(of: "<[^>]*>", with: " ", options: .regularExpression)
+        for (entity, replacement) in [
+            ("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+            ("&quot;", "\""), ("&#39;", "'"), ("&#x27;", "'"),
+        ] {
+            value = value.replacingOccurrences(of: entity, with: replacement, options: .literal)
+        }
+
+        value = value.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Tags and mentions leave dangling separators behind ("- , :").
+        value = value.trimmingCharacters(in: CharacterSet(charactersIn: "-–—:;,|/·. "))
+
+        guard !value.isEmpty else {
             let suffix = threadID.suffix(6)
             return suffix.isEmpty ? "Thread" : "Thread \(suffix)"
         }
-        return trimmed.count <= 48 ? trimmed : String(trimmed.prefix(47)) + "…"
+
+        let limit = 60
+        guard value.count > limit else { return value }
+        let cut = value.prefix(limit)
+        // Prefer a word boundary; a hard cut mid-word reads like corruption.
+        if let space = cut.lastIndex(of: " "),
+           cut.distance(from: cut.startIndex, to: space) > limit / 2 {
+            return String(cut[..<space]).trimmingCharacters(in: .whitespaces) + "…"
+        }
+        return String(cut) + "…"
     }
 
     /// `im.chat.member.bot.added_v1` / `bot_added` style keys.
@@ -3300,32 +3378,81 @@ enum PiSessionStore {
     /// message from the head, without loading whole (possibly multi-MB) files.
     /// `RemotePiSessionStore` feeds the same parser with fetched head/tail
     /// bytes, so local and remote session rows label sessions identically.
+    /// Reads a session file from disk.
+    ///
+    /// The whole file is streamed instead of sampling head and tail: pi appends a
+    /// `session_info` entry wherever `/name` is run, so a session renamed halfway
+    /// through a long conversation kept no name at all (both windows missed it) and
+    /// the Sessions row fell back to the first prompt. Streaming is bounded by the
+    /// file size and only parses lines that look like a name or the first user
+    /// message.
     static func summarize(_ path: String) -> (name: String?, preview: String?)? {
         guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? handle.close() }
 
-        let size = (try? handle.seekToEnd()) ?? 0
-        guard size > 0 else { return nil }
+        var name: String?
+        var preview: String?
+        var carry = Data()
+        var scanned = 0
+        let chunkSize = 64 * 1024
+        /// The first user message is always near the top, so the preview stops
+        /// looking after this much of the file.
+        let previewWindow = 128 * 1024
+        let nameMarker = Data("session_info".utf8)
+        let userMarker = Data("\"role\":\"user\"".utf8)
 
-        let tailLength = min(size, 96 * 1024)
-        try? handle.seek(toOffset: size - tailLength)
-        let tail = (try? handle.readToEnd()) ?? Data()
+        func consume(_ line: Data) {
+            guard !line.isEmpty else { return }
+            if line.range(of: nameMarker) != nil, let value = sessionInfoName(line) {
+                // Latest wins: the file is append-only and a later entry renames.
+                name = value
+            }
+            guard preview == nil, scanned <= previewWindow,
+                  line.range(of: userMarker) != nil,
+                  let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  object["type"] as? String == "message",
+                  let message = object["message"] as? [String: Any],
+                  message["role"] as? String == "user",
+                  let text = messageText(message) else { return }
+            preview = text
+        }
 
-        try? handle.seek(toOffset: 0)
-        let head = (try? handle.read(upToCount: Int(min(size, 64 * 1024)))) ?? Data()
+        while let data = try? handle.read(upToCount: chunkSize), !data.isEmpty {
+            scanned += data.count
+            carry.append(data)
+            while let newline = carry.firstIndex(of: 0x0A) {
+                consume(Data(carry[carry.startIndex..<newline]))
+                carry.removeSubrange(carry.startIndex...newline)
+            }
+            // No pi entry is this long; drop a runaway line instead of buffering it.
+            if carry.count > 4 * 1024 * 1024 { carry.removeAll(keepingCapacity: true) }
+        }
+        consume(carry)
 
-        return summarize(head: head, tail: tail)
+        guard scanned > 0 else { return nil }
+        return (name, preview.map(condense))
     }
 
-    static func summarize(head: Data, tail: Data) -> (name: String?, preview: String?) {
-        // Name: latest session_info in the tail.
-        var name: String?
-        for line in tail.split(separator: 0x0A) {
-            guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
-                  object["type"] as? String == "session_info",
-                  let value = object["name"] as? String else { continue }
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            name = trimmed.isEmpty ? nil : trimmed
+    /// Summarises already-read fragments. Used for remote listings, where the shell
+    /// side sends the head, the tail and the last `session_info` line so the gap in
+    /// the middle (and long names set there) is not lost.
+    static func summarize(
+        head: Data,
+        tail: Data,
+        latestNameLine: Data? = nil
+    ) -> (name: String?, preview: String?) {
+        // Newest name wins: the explicit line, then the tail, then the head — a
+        // chat-thread session is created with its name at the top.
+        var name = latestNameLine.flatMap(sessionInfoName)
+        if name == nil {
+            for line in tail.split(separator: 0x0A).reversed() {
+                if let value = sessionInfoName(Data(line)) { name = value; break }
+            }
+        }
+        if name == nil {
+            for line in head.split(separator: 0x0A) {
+                if let value = sessionInfoName(Data(line)) { name = value; break }
+            }
         }
 
         // Preview: first user message in the head.
@@ -3341,6 +3468,16 @@ enum PiSessionStore {
         }
 
         return (name, preview.map(condense))
+    }
+
+    /// The display name carried by one JSONL line, when that line is a
+    /// `session_info` entry.
+    private static func sessionInfoName(_ line: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              object["type"] as? String == "session_info",
+              let value = object["name"] as? String else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private static func messageText(_ message: [String: Any]) -> String? {
@@ -4072,7 +4209,10 @@ enum RemotePiSessionStore {
           size=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
           head=$(head -c 65536 "$f" 2>/dev/null | b64)
           tail=$(tail -c 98304 "$f" 2>/dev/null | b64)
-          printf 'F\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$f" "$mt" "$size" "$head" "$tail"
+          # The newest name can sit between the head and the tail: a session renamed
+          # in the middle of a long conversation has no session_info in either.
+          last=$(grep -a '"type":"session_info"' "$f" 2>/dev/null | tail -n 1 | head -c 8192 | b64)
+          printf 'F\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$f" "$mt" "$size" "$head" "$tail" "$last"
         done
         """
 
@@ -4094,8 +4234,15 @@ enum RemotePiSessionStore {
                 ?? Date.distantPast
             let head = Data(base64Encoded: String(fields[4])) ?? Data()
             let tail = Data(base64Encoded: String(fields[5])) ?? Data()
+            let lastNameLine = fields.count >= 7
+                ? Data(base64Encoded: String(fields[6]))
+                : nil
             if head.isEmpty && tail.isEmpty { continue }
-            let summary = PiSessionStore.summarize(head: head, tail: tail)
+            let summary = PiSessionStore.summarize(
+                head: head,
+                tail: tail,
+                latestNameLine: lastNameLine
+            )
             infos.append(PiSessionInfo(
                 path: filePath,
                 name: summary.name,
@@ -7065,7 +7212,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             profile: profile
         ) else { return }
 
-        let title = ImEventPayload.sessionTitle(from: thread.text, threadID: thread.threadID)
+        let title = ImEventPayload.sessionTitle(
+            from: thread.text,
+            mentions: thread.mentions,
+            threadID: thread.threadID
+        )
         guard let session = PiSessionStore.createEmptySession(in: folder, name: title) else {
             debugLog("im thread session create failed profile=\(profile) folder=\(folder.path)")
             return
@@ -7281,8 +7432,17 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 skipped += 1
                 continue
             }
+            // The message list carries the same rendered `content` and `mentions`
+            // the live event does, so titles are cleaned the same way.
             let text = (message["content"] as? String) ?? ""
-            pending.append((threadID, ImEventPayload.sessionTitle(from: text, threadID: threadID)))
+            pending.append((
+                threadID,
+                ImEventPayload.sessionTitle(
+                    from: text,
+                    mentions: ImEventPayload.mentionNames(from: message),
+                    threadID: threadID
+                )
+            ))
         }
 
         // Newest first: `pending` follows the channel order, so a small budget
