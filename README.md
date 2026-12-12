@@ -960,6 +960,20 @@ from the channel itself:
   runs pi.
 - `PI_OVERLAY_TEST_SYNC=1` presses it after launch for scripted checks.
 
+Each generated session also remembers **which Lark message it came from**. The ids
+are written in two places, so the trail survives either one being deleted:
+
+- `~/.config/pi-overlay/im-chats.json`, under `sessions` (keyed by session file):
+  `chat_id`, `message_id` (the message that created it), `thread_id`, `root_id`
+  (for a reply), `message_link` when Lark returned an app link, and the title.
+- inside the session file itself, as a `custom` entry pi keeps as metadata and
+  never sends to the model:
+  `{"type":"custom","customType":"pi-overlay.lark","data":{…}}`. `pi --mode rpc
+  --session <file>` still opens the session with `messageCount: 0`.
+
+The Sessions row shows them in its tooltip (`Lark message om_…`, `Thread omt_…`,
+`Chat oc_…`, and the link).
+
 Chats and threads are remembered in `~/.config/pi-overlay/im-chats.json`
 (`PI_OVERLAY_IM_CHATS` overrides the path):
 

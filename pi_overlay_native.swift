@@ -3141,6 +3141,8 @@ final class ImChatStore {
     /// Pagination cursor per chat: a channel can hold years of messages, so one
     /// sync reads a bounded window and the next press continues from here.
     private var cursors: [String: [String: String]] = [:]
+    /// session path -> Lark ids it was created from.
+    private var sessionMeta: [String: [String: String]] = [:]
 
     init() {
         if let override = ProcessInfo.processInfo.environment["PI_OVERLAY_IM_CHATS"],
@@ -3191,6 +3193,17 @@ final class ImChatStore {
         save()
     }
 
+    /// Saves the Lark ids of many sessions with one file write.
+    func setSessionMetas(_ entries: [(path: String, meta: [String: String])]) {
+        guard !entries.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        for entry in entries where !entry.meta.isEmpty {
+            sessionMeta[entry.path] = entry.meta
+        }
+        save()
+    }
+
     /// Saves many thread sessions with one file write; a first sync of a busy
     /// channel can add hundreds.
     func setThreadSessions(
@@ -3219,6 +3232,14 @@ final class ImChatStore {
         return nil
     }
 
+    /// The Lark ids a generated session came from, keyed by session file path:
+    /// `chat_id`, `thread_id`, `message_id`, `root_id`, `message_link`, `title`.
+    func sessionMeta(path: String) -> [String: String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessionMeta[path]
+    }
+
     /// Session already recorded for any of `keys` (a thread id and a conversation
     /// root id can both point at the same session).
     func conversationSession(profile: String, chatID: String, keys: [String]) -> String? {
@@ -3233,17 +3254,22 @@ final class ImChatStore {
     }
 
     /// Records one session under every key it answers to, so a later reply that only
-    /// knows the thread id finds what a message-mode root created.
+    /// knows the thread id finds what a message-mode root created, and keeps the Lark
+    /// ids next to it.
     func setConversationSession(
         _ path: String,
         profile: String,
         chatID: String,
-        keys: [String]
+        keys: [String],
+        meta: [String: String] = [:]
     ) {
         lock.lock()
         defer { lock.unlock() }
         for key in keys where !key.isEmpty {
             threads[profile, default: [:]][threadKey(chatID: chatID, threadID: key)] = path
+        }
+        if !meta.isEmpty {
+            sessionMeta[path] = meta
         }
         save()
     }
@@ -3266,6 +3292,7 @@ final class ImChatStore {
         chats = sanitize(root["chats"])
         threads = sanitize(root["threads"])
         cursors = sanitize(root["cursors"])
+        sessionMeta = sanitize(root["sessions"])
     }
 
     private func sanitize(_ value: Any?) -> [String: [String: String]] {
@@ -3279,7 +3306,9 @@ final class ImChatStore {
     }
 
     private func save() {
-        let payload: [String: Any] = ["chats": chats, "threads": threads, "cursors": cursors]
+        let payload: [String: Any] = [
+            "chats": chats, "threads": threads, "cursors": cursors, "sessions": sessionMeta,
+        ]
         guard let data = try? JSONSerialization.data(
             withJSONObject: payload,
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -3391,7 +3420,15 @@ enum PiSessionStore {
     /// on the first prompt, so a chat thread needs this placeholder to be pickable
     /// in the Sessions row before anyone continues it. Nothing is sent to a model.
     @discardableResult
-    static func createEmptySession(in cwd: URL, name: String) -> URL? {
+    /// Creates an empty, named session. `metadata` is written as a `custom` entry so
+    /// the session file itself remembers where it came from (a Lark chat/message) even
+    /// if the overlay's own store is lost — pi keeps unknown `custom` entries as
+    /// metadata and never puts them in model context.
+    static func createEmptySession(
+        in cwd: URL,
+        name: String,
+        metadata: [String: String] = [:]
+    ) -> URL? {
         let resolvedCwd = PiPaths.canonical(cwd.path)
         let directory = directory(for: URL(fileURLWithPath: resolvedCwd))
         do {
@@ -3421,6 +3458,7 @@ enum PiSessionStore {
         let cleaned = name
             .replacingOccurrences(of: "[\r\n]+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        var lastEntryID: String?
         if !cleaned.isEmpty,
            let info = jsonLine([
                "type": "session_info",
@@ -3430,6 +3468,18 @@ enum PiSessionStore {
                "name": cleaned,
            ]) {
             lines.append(info)
+            lastEntryID = String(sessionID.prefix(8))
+        }
+
+        if !metadata.isEmpty, let custom = jsonLine([
+            "type": "custom",
+            "customType": "pi-overlay.lark",
+            "data": metadata,
+            "id": String(sessionID.suffix(8)),
+            "parentId": lastEntryID ?? NSNull(),
+            "timestamp": isoTimestamp(now),
+        ]) {
+            lines.append(custom)
         }
 
         // `<timestamp>_<id>.jsonl`, with `:`/`.` replaced so the name is safe and
@@ -7367,9 +7417,24 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             threadID: conversation.key
         )
 
-        func finish(_ title: String) {
+        func finish(_ title: String, link: String = "") {
             defer { imThreadJobs.remove(conversation.key) }
-            guard let session = PiSessionStore.createEmptySession(in: folder, name: title) else {
+            // The Lark ids travel with the session: in the overlay's store and inside
+            // the session file itself (as a custom entry).
+            var meta: [String: String] = [
+                "chat_id": conversation.chatID,
+                "message_id": conversation.messageID,
+                "title": title,
+            ]
+            if !conversation.threadID.isEmpty { meta["thread_id"] = conversation.threadID }
+            if !conversation.rootID.isEmpty { meta["root_id"] = conversation.rootID }
+            if !link.isEmpty { meta["message_link"] = link }
+
+            guard let session = PiSessionStore.createEmptySession(
+                in: folder,
+                name: title,
+                metadata: meta
+            ) else {
                 debugLog(
                     "im session create failed profile=\(profile) folder=\(folder.path)"
                 )
@@ -7379,11 +7444,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 session.path,
                 profile: profile,
                 chatID: conversation.chatID,
-                keys: keys
+                keys: keys,
+                meta: meta
             )
             debugLog(
                 "im session created profile=\(profile) chat=\(conversation.chatID) "
-                    + "thread=\(conversation.threadID) root=\(conversation.rootID) "
+                    + "thread=\(conversation.threadID) message=\(conversation.messageID) "
+                    + "root=\(conversation.rootID) "
                     + "key=\(conversation.key) name=\(title) path=\(session.path)"
             )
             // The new file belongs in the Sessions row right away when that folder
@@ -7406,15 +7473,16 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let title = self?.threadRootTitle(account: account, rootID: rootID)
+            let root = self?.threadRoot(account: account, rootID: rootID)
             DispatchQueue.main.async {
-                finish(title ?? replyTitle)
+                finish(root?.title ?? replyTitle, link: root?.link ?? "")
             }
         }
     }
 
-    /// Text of the message a conversation was started on, for its session name.
-    private func threadRootTitle(account: ImAccount, rootID: String) -> String? {
+    /// Text and app link of the message a conversation was started on, for its
+    /// session name and for the stored metadata.
+    private func threadRoot(account: ImAccount, rootID: String) -> (title: String, link: String)? {
         let command = imCommand(
             account,
             "im +messages-mget --message-ids \(PiLauncher.shellQuote(rootID)) --format json"
@@ -7437,7 +7505,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             mentions: ImEventPayload.mentionNames(from: root),
             threadID: rootID
         )
-        return title.isEmpty ? nil : title
+        guard !title.isEmpty else { return nil }
+        return (title, (root["message_app_link"] as? String) ?? "")
     }
 
     // MARK: Thread sync (IM profiles)
@@ -7632,7 +7701,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let limit = account.syncThreadsPerPress
         let unit = account.sessionUnit
         var seen = Set<String>()
-        var pending: [(keys: [String], title: String)] = []
+        var pending: [
+            (keys: [String], title: String, messageID: String, threadID: String, link: String)
+        ] = []
         var skipped = 0
         var messagesScanned = 0
         var pages = 0
@@ -7667,7 +7738,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                         from: conversation.text,
                         mentions: conversation.mentions,
                         threadID: conversation.key
-                    )
+                    ),
+                    conversation.messageID,
+                    conversation.threadID,
+                    (message["message_app_link"] as? String) ?? ""
                 ))
             }
         }
@@ -7711,19 +7785,31 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         // Newest first: `pending` follows the channel order, so a small budget always
         // takes the most recent threads.
         let taking = Array(pending.prefix(limit))
+        // `written` holds one entry per identity (a conversation is keyed by both its
+        // thread id and its root/message id), so the created count is tracked apart.
         var written: [(threadID: String, path: String)] = []
+        var created = 0
+        var metas: [(path: String, meta: [String: String])] = []
         for conversation in taking {
+            var meta: [String: String] = ["chat_id": chatID, "title": conversation.title]
+            if !conversation.messageID.isEmpty { meta["message_id"] = conversation.messageID }
+            if !conversation.threadID.isEmpty { meta["thread_id"] = conversation.threadID }
+            if !conversation.link.isEmpty { meta["message_link"] = conversation.link }
             guard let session = PiSessionStore.createEmptySession(
                 in: folder,
-                name: conversation.title
+                name: conversation.title,
+                metadata: meta
             ) else { continue }
             // Stored under every identity it answers to (thread id and root/message
             // id), so a later reply finds it whichever key it knows.
+            created += 1
             for key in conversation.keys where !key.isEmpty {
                 written.append((key, session.path))
             }
+            metas.append((session.path, meta))
         }
         imChats.setThreadSessions(written, profile: profile, chatID: chatID)
+        imChats.setSessionMetas(metas)
 
         // When this window still has unseen threads beyond the budget, keep whatever
         // cursor exists: there is still work in the newer pages. Otherwise this press
@@ -7737,12 +7823,12 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         debugLog(
             "im sync profile=\(profile) chat=\(chatID) folder=\(folder.path) "
                 + "pages=\(pages) messages=\(messagesScanned) threads=\(pending.count) "
-                + "limit=\(limit) created=\(written.count) skipped=\(skipped) "
+                + "limit=\(limit) created=\(created) skipped=\(skipped) "
                 + "complete=\(complete) more=\(more)"
         )
         return .synced(
             chatID: chatID,
-            created: written.count,
+            created: created,
             skipped: skipped,
             messages: messagesScanned,
             more: more
@@ -8865,7 +8951,16 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             item.representedObject = info.path
             item.target = self
             item.action = #selector(sessionMenuItemSelected(_:))
-            item.toolTip = "\(info.path)\nLast activity \(stamp)"
+            var tip = "\(info.path)\nLast activity \(stamp)"
+            // Sessions generated from a chat carry their Lark ids; showing them makes
+            // the session traceable back to the message it came from.
+            if let meta = imChats.sessionMeta(path: info.path) {
+                if let id = meta["message_id"] { tip += "\nLark message \(id)" }
+                if let thread = meta["thread_id"] { tip += "\nThread \(thread)" }
+                if let chat = meta["chat_id"] { tip += "\nChat \(chat)" }
+                if let link = meta["message_link"], !link.isEmpty { tip += "\n\(link)" }
+            }
+            item.toolTip = tip
             if info.path == currentFile {
                 item.state = .on
                 selected = index
