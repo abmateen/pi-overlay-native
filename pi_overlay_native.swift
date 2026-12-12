@@ -6416,8 +6416,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 statusLabel.textColor = .systemOrange
             } else if let tool = tab.activeTool {
                 // A tool call is a held status too: pi streams nothing until the
-                // command returns.
-                statusLabel.stringValue = "RUNNING \(tool.name.uppercased())"
+                // command returns. The seconds tick here, where updating is free.
+                let seconds = max(0, Int(Date().timeIntervalSince(tool.startedAt)))
+                statusLabel.stringValue = "RUNNING \(tool.name.uppercased()) · \(seconds)s"
                 statusLabel.textColor = .systemOrange
             } else if tab.session == nil, tab.exitStatus != nil {
                 statusLabel.stringValue = tab.isRemote ? "SSH/PI EXITED" : "PI EXITED"
@@ -10927,11 +10928,18 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
           : null;
         window.renderMarkdown = function(text) {
           const content = document.getElementById('content');
+          const scroller = document.scrollingElement || document.documentElement;
+          // Follow the stream only when the reader is already at the bottom;
+          // replacing the HTML would otherwise jump back to the top on every
+          // delta (and on every tool-line update), which read as broken layout.
+          const atBottom = window.innerHeight + window.scrollY >= scroller.scrollHeight - 32;
+          const previous = window.scrollY;
           if (md) {
             content.innerHTML = md.render(text || '');
           } else {
             content.textContent = text || '';
           }
+          window.scrollTo(0, atBottom ? scroller.scrollHeight : previous);
         };
         </script>
         </body>
@@ -11197,13 +11205,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         // answer so the thinking toggle can be armed ahead of a turn.
         let visible = !isMinimized && !isCompact && (isSelfMode || !responseText.isEmpty)
         responseButton.isHidden = !visible
-        var caption = responseExpanded ? "▾  Response" : "▸  Response"
-        if let tool = activeRpcTab?.activeTool {
-            // Visible even with the panel collapsed: the call is what the turn is
-            // waiting on.
-            caption += " · \(tool.name) \(max(0, Int(Date().timeIntervalSince(tool.startedAt))))s"
-        }
-        responseButton.title = caption
+        // Keep the caption short: the button has a fixed 118 pt frame in the response
+        // row, and the running tool already shows in the status pill and the panel.
+        responseButton.title = responseExpanded ? "▾  Response" : "▸  Response"
         responseDivider.isHidden = !visible
         responseCopyButton.isHidden = !visible
         responseDownloadButton.isHidden = !visible
@@ -11277,8 +11281,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 return
             }
             guard self.activeRpcTab?.activeTool != nil else { return }
-            self.updateResponseButton()
-            if self.responseExpanded { self.renderMarkdown() }
+            // Only the pill: re-rendering the panel every second would reset its
+            // scroll position and any selection the user is making.
+            if self.statusLabel.stringValue.hasPrefix("RUNNING ") {
+                self.showIdleStatus()
+            }
         }
     }
 
@@ -11320,11 +11327,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         )
     }
 
-    /// `⚙ bash · ls -la /tmp · 12s` for the panel and the Response row.
+    /// `⚙ bash · ls -la /tmp` for the panel. The elapsed time is deliberately not
+    /// part of it: the panel is markdown that would have to be re-rendered every
+    /// second to tick, which resets its scroll position and text selection. The pill
+    /// carries the live seconds instead.
     static func toolLine(for tool: ToolActivity) -> String {
-        let seconds = max(0, Int(Date().timeIntervalSince(tool.startedAt)))
         let args = tool.summary.isEmpty ? "" : " · \(tool.summary)"
-        return "⚙ \(tool.name)\(args) · \(seconds)s"
+        return "⚙ \(tool.name)\(args)"
     }
 
     /// The response panel's text. A Thinking section only exists when there is
