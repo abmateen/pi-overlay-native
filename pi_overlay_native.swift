@@ -1833,6 +1833,10 @@ struct ImAccount {
     /// Where a chat that the bot is added to gets its folder. Empty means "next to
     /// the profile's first tab", so groups land in the same workspace.
     var rootPath: String = ""
+    /// The bot's own open id (`ou_…`), used to recognise a mention of this bot. Empty
+    /// is normal: it is learned from the chat's bot list (`app_id` → `member_id`) and
+    /// cached.
+    var botID: String = ""
     /// How many threads one ⟳ press creates (`sync = 5`). Threads come newest
     /// first, so pressing again walks further back in chunks of this size instead
     /// of flooding the session list with a channel's whole history.
@@ -2072,7 +2076,7 @@ final class ProfileStore {
                     case "provider", "cli", "cli_path", "user", "user_label", "user_id",
                          "app", "app_id", "event", "event_command", "stream",
                          "watch", "watch_keys", "root", "root_path", "sync", "sync_threads",
-                         "sessions", "session_unit":
+                         "sessions", "session_unit", "bot", "bot_id":
                         var account = profiles[index].im ?? ImAccount()
                         switch key {
                         case "provider":
@@ -2091,6 +2095,8 @@ final class ProfileStore {
                             account.syncLimit = value
                         case "sessions", "session_unit":
                             account.sessionsMode = value
+                        case "bot", "bot_id":
+                            account.botID = value
                         case "user", "user_label":
                             account.userLabel = value
                         case "user_id":
@@ -2214,6 +2220,7 @@ final class ProfileStore {
                 if !im.rootPath.isEmpty { lines.append("root = \(im.rootPath)") }
                 if !im.syncLimit.isEmpty { lines.append("sync = \(im.syncLimit)") }
                 if !im.sessionsMode.isEmpty { lines.append("sessions = \(im.sessionsMode)") }
+                if !im.botID.isEmpty { lines.append("bot = \(im.botID)") }
                 lines.append("")
             }
             for tab in profile.tabs {
@@ -2591,7 +2598,8 @@ enum ImEventPayload {
     static func conversation(
         from event: [String: Any],
         unit: ImAccount.SessionUnit,
-        fallbackChatID: String = ""
+        fallbackChatID: String = "",
+        mentioned: Bool = false
     ) -> (
         chatID: String,
         threadID: String,
@@ -2609,7 +2617,9 @@ enum ImEventPayload {
         guard !chatID.isEmpty else { return nil }
 
         let threadID = string(["thread_id"], in: event)
-        if unit == .threads, threadID.isEmpty { return nil }
+        // In `threads` mode a plain message is not a conversation — unless the bot is
+        // mentioned, which is a direct request to this account and always deserves one.
+        if unit == .threads, threadID.isEmpty, !mentioned { return nil }
 
         let messageID = string(["message_id", "id"], in: event)
         guard !messageID.isEmpty else { return nil }
@@ -2630,6 +2640,20 @@ enum ImEventPayload {
             messageText(from: event),
             mentionNames(from: event)
         )
+    }
+
+    /// Open ids of the mentioned accounts (`mentions[].id`), which is how a mention of
+    /// this bot is recognised: the bot's own id comes from the chat's bot list
+    /// (`app_id` → `member_id`).
+    static func mentionIDs(from event: [String: Any]) -> [String] {
+        var ids: [String] = []
+        for source in [event, body(from: event) ?? [:]] {
+            guard let mentions = source["mentions"] as? [[String: Any]] else { continue }
+            for mention in mentions {
+                if let id = mention["id"] as? String, !id.isEmpty { ids.append(id) }
+            }
+        }
+        return ids
     }
 
     /// `@`-prefixed spellings of the event's mentions. Lark renders them either as
@@ -3164,6 +3188,8 @@ final class ImChatStore {
     private var cursors: [String: [String: String]] = [:]
     /// session path -> Lark ids it was created from.
     private var sessionMeta: [String: [String: String]] = [:]
+    /// profile -> ["id": bot open id, "name": display name].
+    private var bots: [String: [String: String]] = [:]
 
     init() {
         if let override = ProcessInfo.processInfo.environment["PI_OVERLAY_IM_CHATS"],
@@ -3253,6 +3279,30 @@ final class ImChatStore {
         return nil
     }
 
+    /// The bot identity learned for a profile: its open id (what `mentions[].id`
+    /// uses) and display name, resolved once from a chat's bot list.
+    func bot(profile: String) -> (id: String, name: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = bots[profile], let id = entry["id"], !id.isEmpty else { return nil }
+        return (id, entry["name"] ?? "")
+    }
+
+    func setBot(profile: String, id: String, name: String) {
+        guard !id.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        bots[profile] = ["id": id, "name": name]
+        save()
+    }
+
+    /// Every chat known for a profile, for one-off lookups that need a chat id.
+    func chatIDs(profile: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array((chats[profile] ?? [:]).keys)
+    }
+
     /// The Lark ids a generated session came from, keyed by session file path:
     /// `chat_id`, `thread_id`, `message_id`, `root_id`, `message_link`, `title`.
     func sessionMeta(path: String) -> [String: String]? {
@@ -3314,6 +3364,7 @@ final class ImChatStore {
         threads = sanitize(root["threads"])
         cursors = sanitize(root["cursors"])
         sessionMeta = sanitize(root["sessions"])
+        bots = sanitize(root["bots"])
     }
 
     private func sanitize(_ value: Any?) -> [String: [String: String]] {
@@ -3329,6 +3380,7 @@ final class ImChatStore {
     private func save() {
         let payload: [String: Any] = [
             "chats": chats, "threads": threads, "cursors": cursors, "sessions": sessionMeta,
+            "bots": bots,
         ]
         guard let data = try? JSONSerialization.data(
             withJSONObject: payload,
@@ -7258,6 +7310,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             return
         }
 
+        // The mention detector needs the bot's own open id; resolve it in the
+        // background the first time this profile's stream starts.
+        learnImBotIdentity(profile: name, account: account)
+
         if let existing = imStreamers[name] {
             // Any child still up is reused as-is; only missing ones are launched.
             // Re-selecting the profile is therefore also the retry for a single
@@ -7491,9 +7547,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         guard mode == .selfHost, !isPreviewMode else { return }
         guard let index = profiles.firstIndex(where: { $0.name == profile }) else { return }
         let account = profiles[index].im
+        let mentioned = imMentionsBot(event: event, profile: profile, account: account)
         guard let conversation = ImEventPayload.conversation(
             from: event,
-            unit: account?.sessionUnit ?? .messages
+            unit: account?.sessionUnit ?? .messages,
+            mentioned: mentioned
         ) else { return }
 
         // Both identities are checked: a thread's session may have been created from
@@ -7544,6 +7602,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             if !conversation.threadID.isEmpty { meta["thread_id"] = conversation.threadID }
             if !conversation.rootID.isEmpty { meta["root_id"] = conversation.rootID }
             if !link.isEmpty { meta["message_link"] = link }
+            if mentioned { meta["via"] = "mention" }
 
             guard let session = PiSessionStore.createEmptySession(
                 in: folder,
@@ -7566,7 +7625,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 "im session created profile=\(profile) chat=\(conversation.chatID) "
                     + "thread=\(conversation.threadID) message=\(conversation.messageID) "
                     + "root=\(conversation.rootID) "
-                    + "key=\(conversation.key) name=\(title) path=\(session.path)"
+                    + "key=\(conversation.key) mentioned=\(mentioned) "
+                    + "name=\(title) path=\(session.path)"
             )
             // The new file belongs in the Sessions row right away when that folder
             // is the visible tab's folder.
@@ -7591,6 +7651,77 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             let root = self?.threadRoot(account: account, rootID: rootID)
             DispatchQueue.main.async {
                 finish(root?.title ?? replyTitle, link: root?.link ?? "")
+            }
+        }
+    }
+
+    /// Whether the event @mentions this profile's bot, using the cached bot id (or the
+    /// `bot =` override). An unknown identity simply means "not a mention" — the
+    /// learner fills it in.
+    private func imMentionsBot(event: [String: Any], profile: String, account: ImAccount?) -> Bool {
+        let botID = imBotID(profile: profile, account: account)
+        guard !botID.isEmpty else { return false }
+        return ImEventPayload.mentionIDs(from: event).contains(botID)
+    }
+
+    private func imBotID(profile: String, account: ImAccount?) -> String {
+        if let explicit = account?.botID.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        return imChats.bot(profile: profile)?.id ?? ""
+    }
+
+    /// Resolves the bot's own open id once per profile: `+chat-members-list
+    /// --member-types bot` reports `app_id` beside each bot's `member_id`, so the app id
+    /// in the profile identifies us. Cached in im-chats.json, so a mention costs no API
+    /// call after the first run.
+    private func learnImBotIdentity(profile: String, account: ImAccount) {
+        guard account.botID.trimmingCharacters(in: .whitespaces).isEmpty,
+              imChats.bot(profile: profile) == nil else { return }
+        guard let chatID = imChats.chatIDs(profile: profile).first else {
+            debugLog("im bot identity skipped profile=\(profile) reason=no known chat")
+            return
+        }
+        let command = imCommand(
+            account,
+            "im +chat-members-list --chat-id \(PiLauncher.shellQuote(chatID)) "
+                + "--member-types bot --page-all --format json"
+        )
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let result = ImCLI.run(command, timeout: 30)
+            guard result.status == 0,
+                  let json = self.imJSON(result.stdout),
+                  let data = json["data"] as? [String: Any],
+                  let bots = data["bots"] as? [[String: Any]] else {
+                debugLog(
+                    "im bot identity lookup failed profile=\(profile) status=\(result.status): "
+                        + "\(result.stderr.prefix(120))"
+                )
+                return
+            }
+            let appID = account.appID.trimmingCharacters(in: .whitespaces)
+            let match = bots.first { bot in
+                guard let botApp = bot["app_id"] as? String else { return false }
+                return appID.isEmpty ? true : botApp == appID
+            }
+            guard let match, let id = match["member_id"] as? String, !id.isEmpty else {
+                debugLog(
+                    "im bot identity not found profile=\(profile) app=\(appID) "
+                        + "candidates=\(bots.compactMap { ($0["app_id"] as? String) ?? "" })"
+                )
+                return
+            }
+            let name = (match["name"] as? String) ?? ""
+            DispatchQueue.main.async {
+                self.imChats.setBot(profile: profile, id: id, name: name)
+                debugLog(
+                    "im bot identity learned profile=\(profile) app=\(appID) "
+                        + "bot=\(id) name=\(name)"
+                )
+                self.rebuildProfileMenu()
+                self.updateStatusItem()
             }
         }
     }
@@ -7817,22 +7948,31 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let unit = account.sessionUnit
         var seen = Set<String>()
         var pending: [
-            (keys: [String], title: String, messageID: String, threadID: String, link: String)
+            (
+                keys: [String], title: String, messageID: String, threadID: String,
+                link: String, mentioned: Bool
+            )
         ] = []
         var skipped = 0
         var messagesScanned = 0
         var pages = 0
 
+        let botID = imBotID(profile: profile, account: account)
+
         /// Collects the conversations of one window, newest first, skipping the ones
         /// that already have a session file. The message list holds top-level
         /// messages, so in `messages` mode each of them is a conversation of its own;
-        /// in `threads` mode only the ones carrying a `thread_id` count.
+        /// in `threads` mode only the ones carrying a `thread_id` or mentioning the
+        /// bot count.
         func collect(_ messages: [[String: Any]]) {
             for message in messages {
+                let mentioned = !botID.isEmpty
+                    && ImEventPayload.mentionIDs(from: message).contains(botID)
                 guard let conversation = ImEventPayload.conversation(
                     from: message,
                     unit: unit,
-                    fallbackChatID: chatID
+                    fallbackChatID: chatID,
+                    mentioned: mentioned
                 ) else { continue }
                 let keys = [conversation.threadID, conversation.key]
                 let identity = unit == .threads ? conversation.threadID : conversation.key
@@ -7856,7 +7996,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                     ),
                     conversation.messageID,
                     conversation.threadID,
-                    (message["message_app_link"] as? String) ?? ""
+                    (message["message_app_link"] as? String) ?? "",
+                    mentioned
                 ))
             }
         }
@@ -7910,6 +8051,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             if !conversation.messageID.isEmpty { meta["message_id"] = conversation.messageID }
             if !conversation.threadID.isEmpty { meta["thread_id"] = conversation.threadID }
             if !conversation.link.isEmpty { meta["message_link"] = conversation.link }
+            if conversation.mentioned { meta["via"] = "mention" }
             guard let session = PiSessionStore.createEmptySession(
                 in: folder,
                 name: conversation.title,

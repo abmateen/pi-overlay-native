@@ -738,12 +738,13 @@ active = daily
   missing, the first profile is used.
 - Each `[name]` section owns the tab lines that follow it.
 - Optional `provider = lark`, `cli = …`, `user = …`, `user_id = …`, `app = …`,
-  `app_id = …`, `event = …`, `watch = …`, `root = …`, `sync = …` and
-  `sessions = …` lines mark an IM profile; they come before its tab lines. `event`
-  is the shell command its event streamer runs, `watch` adds event keys (one child
-  each), `root` is the folder a newly joined chat gets a tab in, `sync` is how many
-  conversations one ⟳ press creates (default 5) and `sessions` is `messages`
-  (default) or `threads`.
+  `app_id = …`, `event = …`, `watch = …`, `root = …`, `sync = …`, `sessions = …`
+  and `bot = …` lines mark an IM profile; they come before its tab lines. `event` is
+  the shell command its event streamer runs, `watch` adds event keys (one child each),
+  `root` is the folder a newly joined chat gets a tab in, `sync` is how many
+  conversations one ⟳ press creates (default 5), `sessions` is `messages` (default) or
+  `threads`, and `bot` is the bot's own open id when you want to skip the learned
+  lookup.
 - `*` marks the tab that was active; it is restored as the active tab.
 - The optional tab-separated session file is the conversation the tab was last
   viewing (updated when you pick one in the Sessions row and when pi reports the
@@ -943,6 +944,15 @@ messages, and the message itself still lands in the unread queue as usual.
 - A reply **joins** the conversation of the message it answers: the root id is the
   identity, so one thread never gets several sessions. The mapping records both the
   thread id and the root id, so either key finds the session later.
+- A message that **@mentions this bot** always gets a session, even with `sessions =
+  threads` and even when it is a plain message: being addressed directly is a request
+  to this account. Its metadata records `via = mention`. Detection compares
+  `mentions[].id` with the bot's own open id, which is learned once per profile from
+  the chat's bot list (`+chat-members-list --member-types bot` reports `app_id` beside
+  `member_id`) and cached in `im-chats.json` under `bots`; `bot = ou_…` in
+  `profiles.conf` overrides it. Until that one lookup has run (it starts with the
+  event stream) a mention cannot be recognised, so the session is missed — with
+  `sessions = messages` the message still gets one.
 - On a reply the root message is fetched once (`+messages-mget`) so the session is
   named after what it is about instead of its first "ack"; if that lookup fails the
   reply's own text is used. A top-level message is named after itself.
@@ -1004,7 +1014,8 @@ are written in two places, so the trail survives either one being deleted:
   `chat_id`, `message_id` (the message that created it), `thread_id`, `root_id`
   (for a reply), `message_link` when Lark returned an app link, and the title.
 - inside the session file itself, as a `custom` entry pi keeps as metadata and
-  never sends to the model:
+  never sends to the model (a mention-triggered session also carries `"via":
+  "mention"`):
   `{"type":"custom","customType":"pi-overlay.lark","data":{…}}`. `pi --mode rpc
   --session <file>` still opens the session with `messageCount: 0`.
 
