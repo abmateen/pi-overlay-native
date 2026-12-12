@@ -1816,12 +1816,28 @@ struct ImAccount {
     /// first, so pressing again walks further back in chunks of this size instead
     /// of flooding the session list with a channel's whole history.
     var syncLimit: String = ""
+    /// What becomes a session: `messages` (default) turns every top-level message
+    /// into its own conversation, `threads` only gives sessions to messages that
+    /// belong to a thread. A monitoring channel posts standalone cards, which is why
+    /// the default counts every message as a conversation.
+    var sessionsMode: String = ""
 
     /// Key that turns a newly joined chat into a tab.
     static let groupWatchKey = "im.chat.member.bot.added_v1"
 
     /// Threads created by one ⟳ press unless `sync = n` says otherwise.
     static let defaultSyncThreads = 5
+
+    /// A chat message becomes a session either on its own or only through its thread.
+    enum SessionUnit {
+        case messages
+        case threads
+    }
+
+    var sessionUnit: SessionUnit {
+        let raw = sessionsMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.hasPrefix("thread") ? .threads : .messages
+    }
 
     var syncThreadsPerPress: Int {
         guard let value = Int(syncLimit.trimmingCharacters(in: .whitespaces)), value > 0 else {
@@ -2034,7 +2050,8 @@ final class ProfileStore {
                     switch key {
                     case "provider", "cli", "cli_path", "user", "user_label", "user_id",
                          "app", "app_id", "event", "event_command", "stream",
-                         "watch", "watch_keys", "root", "root_path", "sync", "sync_threads":
+                         "watch", "watch_keys", "root", "root_path", "sync", "sync_threads",
+                         "sessions", "session_unit":
                         var account = profiles[index].im ?? ImAccount()
                         switch key {
                         case "provider":
@@ -2051,6 +2068,8 @@ final class ProfileStore {
                             account.rootPath = (value as NSString).expandingTildeInPath
                         case "sync", "sync_threads":
                             account.syncLimit = value
+                        case "sessions", "session_unit":
+                            account.sessionsMode = value
                         case "user", "user_label":
                             account.userLabel = value
                         case "user_id":
@@ -2173,6 +2192,7 @@ final class ProfileStore {
                 if !im.watchKeys.isEmpty { lines.append("watch = \(im.watchKeys)") }
                 if !im.rootPath.isEmpty { lines.append("root = \(im.rootPath)") }
                 if !im.syncLimit.isEmpty { lines.append("sync = \(im.syncLimit)") }
+                if !im.sessionsMode.isEmpty { lines.append("sessions = \(im.sessionsMode)") }
                 lines.append("")
             }
             for tab in profile.tabs {
@@ -2536,33 +2556,55 @@ enum ImEventPayload {
         return cleaned
     }
 
-    /// A message that belongs to a thread.
+    /// One conversation a message belongs to.
     ///
-    /// In a group chat a thread is *created* by replying to a message, and the event
-    /// that announces it is the **reply** — `thread_id` plus a `root_id` pointing at
-    /// the root. Requiring "no root id" therefore missed every new thread in a group
-    /// and only worked in topic chats, where each message is its own root.
-    static func threadReference(
-        from event: [String: Any]
+    /// `unit == .messages`: every top-level message is its own conversation (a
+    /// monitoring channel posts standalone cards, and each is worth a session), and
+    /// a reply joins the conversation of the message it answers.
+    ///
+    /// `unit == .threads`: only messages carrying a `thread_id` count — in a group a
+    /// thread is created by replying, so the announcing event is the reply.
+    ///
+    /// The `key` is the identity used for deduplication: the thread id when the
+    /// message is in one, else the root message id, else its own id.
+    static func conversation(
+        from event: [String: Any],
+        unit: ImAccount.SessionUnit,
+        fallbackChatID: String = ""
     ) -> (
         chatID: String,
         threadID: String,
         rootID: String,
         messageID: String,
+        key: String,
         chatName: String,
         text: String,
         mentions: [String]
     )? {
-        let threadID = string(["thread_id"], in: event)
-        guard !threadID.isEmpty else { return nil }
-        let chatID = string(["chat_id"], in: event)
+        var chatID = string(["chat_id"], in: event)
+        // A `+chat-messages-list` record is fetched per channel, so the caller knows
+        // the chat even when the record omits it.
+        if chatID.isEmpty { chatID = fallbackChatID }
         guard !chatID.isEmpty else { return nil }
+
+        let threadID = string(["thread_id"], in: event)
+        if unit == .threads, threadID.isEmpty { return nil }
+
+        let messageID = string(["message_id", "id"], in: event)
+        guard !messageID.isEmpty else { return nil }
+
+        let rootID = string(["root_id"], in: event)
+        let isReply = !rootID.isEmpty && rootID != messageID
+        // A reply is identified by its root, so every reply in a conversation lands
+        // in the same session; a top-level message is identified by itself.
+        let key = isReply ? rootID : messageID
 
         return (
             chatID,
             threadID,
-            string(["root_id"], in: event),
-            string(["message_id", "id"], in: event),
+            isReply ? rootID : "",
+            messageID,
+            key,
             string(["chat_name", "chat_title"], in: event),
             messageText(from: event),
             mentionNames(from: event)
@@ -3177,10 +3219,33 @@ final class ImChatStore {
         return nil
     }
 
-    func threadSession(profile: String, chatID: String, threadID: String) -> String? {
+    /// Session already recorded for any of `keys` (a thread id and a conversation
+    /// root id can both point at the same session).
+    func conversationSession(profile: String, chatID: String, keys: [String]) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        return threads[profile]?[threadKey(chatID: chatID, threadID: threadID)]
+        for key in keys where !key.isEmpty {
+            if let path = threads[profile]?[threadKey(chatID: chatID, threadID: key)] {
+                return path
+            }
+        }
+        return nil
+    }
+
+    /// Records one session under every key it answers to, so a later reply that only
+    /// knows the thread id finds what a message-mode root created.
+    func setConversationSession(
+        _ path: String,
+        profile: String,
+        chatID: String,
+        keys: [String]
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        for key in keys where !key.isEmpty {
+            threads[profile, default: [:]][threadKey(chatID: chatID, threadID: key)] = path
+        }
+        save()
     }
 
     func setThreadSession(_ path: String, profile: String, chatID: String, threadID: String) {
@@ -7088,11 +7153,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             return
         }
 
-        // A message that belongs to a thread also creates its (empty) session; the
-        // message itself still goes to the inbox below.
-        if ImEventPayload.threadReference(from: event) != nil {
-            openThreadSession(from: event, profile: profile)
-        }
+        // The message also opens (or joins) its conversation session; the text
+        // itself still goes to the inbox below.
+        openConversationSession(from: event, profile: profile)
 
         let text = ImEventPayload.messageText(from: event)
         guard !text.isEmpty else {
@@ -7208,69 +7271,76 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         )
     }
 
-    /// A message in a thread gives that thread an empty session in its chat's
-    /// folder, named after what the thread is about, so it is pickable in the
-    /// Sessions row before anyone continues it. Nothing is sent to pi.
+    /// A message opens an empty session for its conversation: its own, or the one of
+    /// the message it answers. Nothing is sent to pi — the session stays empty until
+    /// the user opens it and writes.
     ///
-    /// The first event of a new thread is usually a **reply** ("ack", "ok"), so the
-    /// root is fetched once to name the session after the thread's subject instead
-    /// of its first answer.
-    private func openThreadSession(from event: [String: Any], profile: String) {
+    /// `sessionUnit` decides what a conversation is: with `messages` (the default) a
+    /// standalone card is a conversation of its own, so a monitoring channel gets one
+    /// session per alert; with `threads` only messages in a thread qualify.
+    private func openConversationSession(from event: [String: Any], profile: String) {
         guard mode == .selfHost, !isPreviewMode else { return }
-        guard let thread = ImEventPayload.threadReference(from: event) else { return }
+        guard let index = profiles.firstIndex(where: { $0.name == profile }) else { return }
+        let account = profiles[index].im
+        guard let conversation = ImEventPayload.conversation(
+            from: event,
+            unit: account?.sessionUnit ?? .messages
+        ) else { return }
 
-        if let known = imChats.threadSession(
+        // Both identities are checked: a thread's session may have been created from
+        // its root message, and a root's session from a reply.
+        let keys = [conversation.threadID, conversation.key]
+        if let known = imChats.conversationSession(
             profile: profile,
-            chatID: thread.chatID,
-            threadID: thread.threadID
+            chatID: conversation.chatID,
+            keys: keys
         ) {
             // A session file that was deleted is recreated; the mapping alone is not
-            // proof that the thread still has one.
+            // proof that the conversation still has one.
             if FileManager.default.fileExists(atPath: known) {
-                debugLog("im thread session exists profile=\(profile) path=\(known)")
+                debugLog("im session exists profile=\(profile) path=\(known)")
                 return
             }
-            debugLog("im thread session missing, recreating profile=\(profile) path=\(known)")
+            debugLog("im session missing, recreating profile=\(profile) path=\(known)")
         }
 
-        // One job per thread: a burst of replies must not race into several
+        // One job per conversation: a burst of replies must not race into several
         // sessions or root lookups.
-        guard imThreadJobs.insert(thread.threadID).inserted else { return }
+        guard imThreadJobs.insert(conversation.key).inserted else { return }
 
         guard let folder = ensureChatFolder(
-            chatID: thread.chatID,
-            name: thread.chatName,
+            chatID: conversation.chatID,
+            name: conversation.chatName,
             profile: profile
         ) else {
-            imThreadJobs.remove(thread.threadID)
+            imThreadJobs.remove(conversation.key)
             return
         }
 
-        let account = profiles.first(where: { $0.name == profile })?.im
         let replyTitle = ImEventPayload.sessionTitle(
-            from: thread.text,
-            mentions: thread.mentions,
-            threadID: thread.threadID
+            from: conversation.text,
+            mentions: conversation.mentions,
+            threadID: conversation.key
         )
 
         func finish(_ title: String) {
-            defer { imThreadJobs.remove(thread.threadID) }
+            defer { imThreadJobs.remove(conversation.key) }
             guard let session = PiSessionStore.createEmptySession(in: folder, name: title) else {
                 debugLog(
-                    "im thread session create failed profile=\(profile) folder=\(folder.path)"
+                    "im session create failed profile=\(profile) folder=\(folder.path)"
                 )
                 return
             }
-            imChats.setThreadSession(
+            imChats.setConversationSession(
                 session.path,
                 profile: profile,
-                chatID: thread.chatID,
-                threadID: thread.threadID
+                chatID: conversation.chatID,
+                keys: keys
             )
             debugLog(
-                "im thread session created profile=\(profile) chat=\(thread.chatID) "
-                    + "thread=\(thread.threadID) root=\(thread.rootID) "
-                    + "name=\(title) path=\(session.path)"
+                "im session created profile=\(profile) chat=\(conversation.chatID) "
+                    + "thread=\(conversation.threadID) root=\(conversation.rootID) "
+                    + "key=\(conversation.key) name=\(title) path=\(session.path)"
             )
             // The new file belongs in the Sessions row right away when that folder
             // is the visible tab's folder.
@@ -7278,16 +7348,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 refreshSessionRow()
             }
             if profile == activeProfileName {
-                flashStatus("NEW THREAD · \(String(title.prefix(24)))", tone: .ok)
+                flashStatus("NEW SESSION · \(String(title.prefix(22)))", tone: .ok)
             }
             updateStatusItem()
         }
 
-        // A reply that points at a different message has a root worth reading: that
-        // is the message the thread is actually about.
-        let rootID = thread.rootID
-        let hasRoot = !rootID.isEmpty && rootID != thread.messageID
-        guard hasRoot, let account else {
+        // A reply points at the message the conversation is about; that root is worth
+        // reading so the session is named after the subject instead of "ack".
+        let rootID = conversation.rootID
+        guard !rootID.isEmpty, let account else {
             finish(replyTitle)
             return
         }
@@ -7300,7 +7369,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
     }
 
-    /// Text of the message a thread was started on, for its session name.
+    /// Text of the message a conversation was started on, for its session name.
     private func threadRootTitle(account: ImAccount, rootID: String) -> String? {
         let command = imCommand(
             account,
@@ -7517,35 +7586,43 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         chatID: String
     ) -> ThreadSyncOutcome {
         let limit = account.syncThreadsPerPress
+        let unit = account.sessionUnit
         var seen = Set<String>()
-        var pending: [(threadID: String, title: String)] = []
+        var pending: [(keys: [String], title: String)] = []
         var skipped = 0
         var messagesScanned = 0
         var pages = 0
 
-        /// Collects the threads of one window, newest first, skipping the ones that
-        /// already have a session file.
+        /// Collects the conversations of one window, newest first, skipping the ones
+        /// that already have a session file. The message list holds top-level
+        /// messages, so in `messages` mode each of them is a conversation of its own;
+        /// in `threads` mode only the ones carrying a `thread_id` count.
         func collect(_ messages: [[String: Any]]) {
             for message in messages {
-                guard let threadID = message["thread_id"] as? String, !threadID.isEmpty,
-                      seen.insert(threadID).inserted else { continue }
-                if let existing = imChats.threadSession(
+                guard let conversation = ImEventPayload.conversation(
+                    from: message,
+                    unit: unit,
+                    fallbackChatID: chatID
+                ) else { continue }
+                let keys = [conversation.threadID, conversation.key]
+                let identity = unit == .threads ? conversation.threadID : conversation.key
+                guard seen.insert(identity).inserted else { continue }
+                if let existing = imChats.conversationSession(
                     profile: profile,
                     chatID: chatID,
-                    threadID: threadID
+                    keys: keys
                 ), FileManager.default.fileExists(atPath: existing) {
                     skipped += 1
                     continue
                 }
                 // The message list carries the same rendered `content` and
                 // `mentions` the live event does, so titles are cleaned the same way.
-                let text = (message["content"] as? String) ?? ""
                 pending.append((
-                    threadID,
+                    keys,
                     ImEventPayload.sessionTitle(
-                        from: text,
-                        mentions: ImEventPayload.mentionNames(from: message),
-                        threadID: threadID
+                        from: conversation.text,
+                        mentions: conversation.mentions,
+                        threadID: conversation.key
                     )
                 ))
             }
@@ -7591,11 +7668,16 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         // takes the most recent threads.
         let taking = Array(pending.prefix(limit))
         var written: [(threadID: String, path: String)] = []
-        for thread in taking {
-            guard let session = PiSessionStore.createEmptySession(in: folder, name: thread.title) else {
-                continue
+        for conversation in taking {
+            guard let session = PiSessionStore.createEmptySession(
+                in: folder,
+                name: conversation.title
+            ) else { continue }
+            // Stored under every identity it answers to (thread id and root/message
+            // id), so a later reply finds it whichever key it knows.
+            for key in conversation.keys where !key.isEmpty {
+                written.append((key, session.path))
             }
-            written.append((thread.threadID, session.path))
         }
         imChats.setThreadSessions(written, profile: profile, chatID: chatID)
 
@@ -7636,13 +7718,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             // a truncated read looks like from the outside.
             let suffix = more ? " · OLDER REMAIN" : ""
             if created > 0 {
-                flashStatus("SYNCED \(created) THREAD\(created == 1 ? "" : "S")\(suffix)", tone: .ok)
+                flashStatus("SYNCED \(created) SESSION\(created == 1 ? "" : "S")\(suffix)", tone: .ok)
             } else if more {
                 flashStatus("NEXT ⟳ GOES DEEPER", tone: .ok)
             } else if skipped > 0 {
-                flashStatus("NO NEW THREADS\(messages == 0 ? "" : " · \(skipped) SEEN")", tone: .ok)
+                flashStatus("NO NEW SESSIONS\(messages == 0 ? "" : " · \(skipped) SEEN")", tone: .ok)
             } else {
-                flashStatus("NO THREADS IN CHANNEL", tone: .ok)
+                flashStatus("NO CONVERSATIONS IN CHANNEL", tone: .ok)
             }
             if profile == activeProfileName, activeRpcTab?.directory?.path == folder.path {
                 refreshSessionRow()

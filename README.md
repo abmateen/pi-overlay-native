@@ -134,7 +134,7 @@ move it.
 | **Sessions dropdown** | Resume a saved session from this folder in the active tab |
 | **Connect to Remote Host…** | Folder dropdown → run `pi --mode rpc` on another machine over SSH (see [Remote sessions](#remote-sessions-ssh)) |
 | **＋ next to Sessions** | Start a new conversation in the active tab (like `/new`) |
-| **⟳ next to ＋** | IM profiles only: take the 5 newest channel threads that have no session and give each an empty one; press again for the next 5 (see [Threads become sessions](#threads-become-sessions)) |
+| **⟳ next to ＋** | IM profiles only: take the 5 newest channel conversations that have no session and give each an empty one; press again for the next 5 (see [Messages become sessions](#messages-become-sessions)) |
 | **Prompt history dropdown** | Show the answer for a previous user prompt, or **Latest answer** |
 | **Profile dropdown** | Switch, create, rename, or delete profiles; each profile owns its tab set, and the menu lists local workspaces and chat (IM) profiles in two sections |
 | **New IM Profile…** | Create a tab-owning profile that also carries a Lark CLI path, a signed-in account, and the event command its streamer runs |
@@ -701,11 +701,12 @@ active = daily
   missing, the first profile is used.
 - Each `[name]` section owns the tab lines that follow it.
 - Optional `provider = lark`, `cli = …`, `user = …`, `user_id = …`, `app = …`,
-  `app_id = …`, `event = …`, `watch = …`, `root = …` and `sync = …` lines mark an
-  IM profile; they come before its tab lines. `event` is the shell command its
-  event streamer runs, `watch` adds event keys (one child each), `root` is the
-  folder a newly joined chat gets a tab in, and `sync` is how many threads one ⟳
-  press creates (default 5).
+  `app_id = …`, `event = …`, `watch = …`, `root = …`, `sync = …` and
+  `sessions = …` lines mark an IM profile; they come before its tab lines. `event`
+  is the shell command its event streamer runs, `watch` adds event keys (one child
+  each), `root` is the folder a newly joined chat gets a tab in, `sync` is how many
+  conversations one ⟳ press creates (default 5) and `sessions` is `messages`
+  (default) or `threads`.
 - `*` marks the tab that was active; it is restored as the active tab.
 - The optional tab-separated session file is the conversation the tab was last
   viewing (updated when you pick one in the Sessions row and when pi reports the
@@ -889,21 +890,25 @@ reachable without editing `profiles.conf` by hand.
   folder: the tab is parked with the profile's runtime and the path is written to
   `profiles.conf` immediately, so a restart in between does not lose it.
 
-#### Threads become sessions
+#### Messages become sessions
 
-A message that **starts a thread** gives that thread an empty pi session inside
-its chat's folder, so the thread is pickable in the **Sessions** row immediately —
-before anyone writes anything in it. Nothing is sent to pi: the session is created
-on disk with a name and no messages, and the message itself still lands in the
-unread queue as usual.
+A chat message opens an empty pi session inside its chat's folder, so it is
+pickable in the **Sessions** row immediately — before anyone writes anything in
+it. Nothing is sent to pi: the session is created on disk with a name and no
+messages, and the message itself still lands in the unread queue as usual.
 
-- Detection: any message carrying a `thread_id` means its thread exists. In a group
-  chat a thread is created by **replying** to a message, so the announcing event is
-  the reply — `thread_id` plus a `root_id`. Requiring "no root id" only worked in
-  topic chats and missed every new thread in a normal group.
+- What counts as a conversation is the profile's `sessions` key. **`messages`** (the
+  default) makes every top-level message its own conversation — what a monitoring
+  channel needs, since its alerts are standalone cards that never belong to a
+  thread. **`threads`** only gives sessions to messages carrying a `thread_id`; in a
+  group a thread is created by replying, so the announcing event is the reply
+  (`thread_id` plus a `root_id`).
+- A reply **joins** the conversation of the message it answers: the root id is the
+  identity, so one thread never gets several sessions. The mapping records both the
+  thread id and the root id, so either key finds the session later.
 - On a reply the root message is fetched once (`+messages-mget`) so the session is
-  named after what the thread is about instead of its first "ack"; if that lookup
-  fails the reply's own text is used.
+  named after what it is about instead of its first "ack"; if that lookup fails the
+  reply's own text is used. A top-level message is named after itself.
 - The session file is exactly what pi writes for an untouched session: a
   `version 3` header plus one `session_info` entry holding the name
   (see pi's `docs/session-format.md`), in
@@ -926,15 +931,16 @@ Sessions row has a **⟳** button (**Sync threads**) on IM profiles that catches
 from the channel itself:
 
 - It scans channel history backwards from the newest message
-  (`+chat-messages-list --page-all --page-size 50`, as the bot) and collects the
-  distinct `thread_id`s, newest first. A thread without a session gets one — same
-  file, same naming as above — and threads that already have their session are
-  skipped. Deleting a session file makes the next sync recreate it.
-- **One press creates at most 5 threads**, the newest ones first, so the session
-  list is not flooded with a channel's whole history (a busy channel reaches back
-  to 2024). `sync = 5` in `profiles.conf` changes the budget (1…200).
-- Pressing ⟳ again continues with the next-newest threads that have no session yet;
-  it does not re-read what it already created. The status pill says
+  (`+chat-messages-list --page-all --page-size 50`, as the bot) and collects each
+  conversation, newest first — every top-level message with `sessions = messages`,
+  only threaded ones with `sessions = threads`. A conversation without a session
+  gets one (same file, same naming as above); ones that already have theirs are
+  skipped, and deleting a session file makes the next sync recreate it.
+- **One press creates at most 5 sessions**, the newest conversations first, so the
+  session list is not flooded with a channel's whole history (a busy channel reaches
+  back to 2024). `sync = 5` in `profiles.conf` changes the budget (1…200).
+- Pressing ⟳ again continues with the next-newest conversations that have no session
+  yet; it does not re-read what it already created. The status pill says
   `SYNCED 5 THREADS · OLDER REMAIN` while a channel has more.
 - Every press reads the **newest window first** (3 pages, 150 messages), so threads
   created since the last press are always picked up; the stored pagination cursor is

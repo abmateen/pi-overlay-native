@@ -29,7 +29,7 @@ every number comes from, so check the mode before you write anything.
 | Per-tab state | `RpcTab` fields |
 | IM profiles / Lark accounts | `ImAccount`, `ProfileStore` sections, `LarkProfileScanner`, `ImProfileEditor` |
 | The IM event streamer | `ImEventStreamer` (one `ImEventChild` per event key) + `ImEventPayload` (event shapes); `ensureImStreamer` / `handleImEvent` / `addChatTab` / `enqueueImMessage` in `OverlayController` |
-| A reaction to a chat event | `handleImEvent` dispatch → `addChatTab` / `ensureChatFolder` (group added), `openThreadSession` (thread start) or `enqueueImMessage` (message body) |
+| A reaction to a chat event | `handleImEvent` dispatch → `addChatTab` / `ensureChatFolder` (group added), `openConversationSession` (message → session, `sessions = messages|threads`) or `enqueueImMessage` (message body) |
 | Chat folder / thread session bookkeeping | `ImChatStore` (`~/.config/pi-overlay/im-chats.json`), `PiSessionStore.createEmptySession` |
 | The ⟳ thread sync button | `syncChatThreads` / `readThreads` / `fetchThreads` in `OverlayController`, one-shot calls through `ImCLI` (temp files, never pipes) |
 | Controller-wide state | `OverlayController` properties |
