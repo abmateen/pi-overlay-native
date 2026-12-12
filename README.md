@@ -946,7 +946,11 @@ messages, and the message itself still lands in the unread queue as usual.
   thread id and the root id, so either key finds the session later.
 - A message that **@mentions this bot** always gets a session, even with `sessions =
   threads` and even when it is a plain message: being addressed directly is a request
-  to this account. Its metadata records `via = mention`. Detection compares
+  to this account. This includes messages sent from the account's own user, which is
+  what mentioning your own bot looks like — those are still kept out of the unread
+  inbox (no echo of our own text), but they do open the session.
+- Mention detection matches *this profile's* bot only: an `@iq` mention needs an `iq`
+  IM profile with its own stream, since the open id belongs to that app. Its metadata records `via = mention`. Detection compares
   `mentions[].id` with the bot's own open id, which is learned once per profile from
   the chat's bot list (`+chat-members-list --member-types bot` reports `app_id` beside
   `member_id`) and cached in `im-chats.json` under `bots`; `bot = ou_…` in

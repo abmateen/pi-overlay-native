@@ -7408,19 +7408,22 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             return
         }
 
-        // A message bridge that echoes the account's own replies would feed the
-        // assistant its own output, so drop self-sent messages.
+        // Sessions come from the conversation, not from who sent the message: a mention
+        // of this bot from the account's own user is still a direct request, and an own
+        // message in a channel is still a conversation. This used to run *after* the
+        // self filter below, so every mention typed by the logged-in user was dropped
+        // before a session could be created.
+        openConversationSession(from: event, profile: profile)
+
+        // The inbox is different: a bridge that echoes the account's own replies would
+        // feed the assistant its own output, so self-sent text is not queued.
         let ownUserID = profiles.first(where: { $0.name == profile })?.im?.userID ?? ""
         let sender = ImEventPayload.senderID(from: event)
         if !ownUserID.isEmpty, sender == ownUserID {
-            debugLog("im event profile=\(profile) kind=\(kind) skipped=self")
+            debugLog("im event profile=\(profile) kind=\(kind) skipped=self (inbox only)")
             updateStatusItem()
             return
         }
-
-        // The message also opens (or joins) its conversation session; the text
-        // itself still goes to the inbox below.
-        openConversationSession(from: event, profile: profile)
 
         let text = ImEventPayload.messageText(from: event)
         guard !text.isEmpty else {
