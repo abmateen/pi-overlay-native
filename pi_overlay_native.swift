@@ -7399,7 +7399,20 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// prints NDJSON — so the record shape is duck-typed (see `ImEventPayload`).
     private func handleImEvent(_ event: [String: Any], profile: String) {
         let kind = ImEventPayload.kind(from: event)
-        debugLog("im event profile=\(profile) kind=\(kind)")
+        // Mentions are rare, so logging them is cheap and makes "the mention never
+        // arrived" distinguishable from "it arrived and was not recognised".
+        let mentionIDs = ImEventPayload.mentionIDs(from: event)
+        if mentionIDs.isEmpty {
+            debugLog("im event profile=\(profile) kind=\(kind)")
+        } else {
+            let botID = imBotID(profile: profile, account: profiles.first { $0.name == profile }?.im)
+            debugLog(
+                "im event profile=\(profile) kind=\(kind) mentions="
+                    + mentionIDs.map { String($0.prefix(14)) }.joined(separator: ",")
+                    + " bot=\(botID.isEmpty ? "-" : String(botID.prefix(14)))"
+                    + " mine=\(botID.isEmpty ? false : mentionIDs.contains(botID))"
+            )
+        }
 
         // The watchdog part: a chat the bot was just added to becomes a tab, so a
         // new group is reachable without hand-editing profiles.conf.
@@ -7555,7 +7568,12 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             from: event,
             unit: account?.sessionUnit ?? .messages,
             mentioned: mentioned
-        ) else { return }
+        ) else {
+            if !ImEventPayload.mentionIDs(from: event).isEmpty {
+                debugLog("im mention without conversation profile=\(profile) ignored")
+            }
+            return
+        }
 
         // Both identities are checked: a thread's session may have been created from
         // its root message, and a root's session from a reply.
@@ -7568,7 +7586,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             // A session file that was deleted is recreated; the mapping alone is not
             // proof that the conversation still has one.
             if FileManager.default.fileExists(atPath: known) {
-                debugLog("im session exists profile=\(profile) path=\(known)")
+                debugLog(
+                    "im session exists profile=\(profile) mentioned=\(mentioned) path=\(known)"
+                )
                 return
             }
             debugLog("im session missing, recreating profile=\(profile) path=\(known)")
