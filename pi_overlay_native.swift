@@ -2536,17 +2536,19 @@ enum ImEventPayload {
         return cleaned
     }
 
-    /// A message that *starts* a thread, rather than a reply inside one.
+    /// A message that belongs to a thread.
     ///
-    /// Lark gives the first message of a topic a `thread_id`; replies carry a
-    /// `root_id` as well. A message is treated as a start when it has a
-    /// `thread_id` and no root other than itself — tolerant of the variants
-    /// (`root_id` == `thread_id`, or `root_id` == the message's own id).
-    static func threadStart(
+    /// In a group chat a thread is *created* by replying to a message, and the event
+    /// that announces it is the **reply** — `thread_id` plus a `root_id` pointing at
+    /// the root. Requiring "no root id" therefore missed every new thread in a group
+    /// and only worked in topic chats, where each message is its own root.
+    static func threadReference(
         from event: [String: Any]
     ) -> (
         chatID: String,
         threadID: String,
+        rootID: String,
+        messageID: String,
         chatName: String,
         text: String,
         mentions: [String]
@@ -2556,13 +2558,11 @@ enum ImEventPayload {
         let chatID = string(["chat_id"], in: event)
         guard !chatID.isEmpty else { return nil }
 
-        let rootID = string(["root_id"], in: event)
-        let messageID = string(["message_id", "id"], in: event)
-        if !rootID.isEmpty, rootID != threadID, rootID != messageID { return nil }
-
         return (
             chatID,
             threadID,
+            string(["root_id"], in: event),
+            string(["message_id", "id"], in: event),
             string(["chat_name", "chat_title"], in: event),
             messageText(from: event),
             mentionNames(from: event)
@@ -2611,6 +2611,14 @@ enum ImEventPayload {
         value = value.replacingOccurrences(of: "@_user_\\d+", with: " ", options: .regularExpression)
         value = value.replacingOccurrences(of: "@_all", with: " ", options: .literal)
 
+        // Cards and calendar shares carry their subject in an attribute; that reads
+        // far better than the body underneath it.
+        value = value.replacingOccurrences(
+            of: #"<[a-z_]+[^>]*\btitle="([^"]+)"[^>]*>"#,
+            with: " $1 ",
+            options: .regularExpression
+        )
+
         // Rich message placeholders keep a readable word so an attachment-only
         // message is still identifiable. A file that carries its name reads better
         // than "[file]".
@@ -2634,6 +2642,14 @@ enum ImEventPayload {
             value = value.replacingOccurrences(of: entity, with: replacement, options: .literal)
         }
 
+        // A card or post keeps its subject on the first line and its body below, so
+        // the title is the first line rather than the whole message run together.
+        if let firstLine = value
+            .split(whereSeparator: { $0.isNewline })
+            .map(String.init)
+            .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+            value = firstLine
+        }
         value = value.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
         value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         // Tags and mentions leave dangling separators behind ("- , :").
@@ -5502,6 +5518,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     private let imChats = ImChatStore()
     /// One thread sync at a time: each one is a handful of rate-limited API calls.
     private var syncInFlight = false
+    /// Threads whose session is being created right now, so a burst of replies to a
+    /// new thread makes one session and one root lookup.
+    private var imThreadJobs: Set<String> = []
     private var pendingSessions: Set<String> = []
     private var dialogQueue: [(tabID: UUID, request: [String: Any])] = []
     private var dialogVisible = false
@@ -7069,9 +7088,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             return
         }
 
-        // A message that starts a thread also creates its (empty) session; the
+        // A message that belongs to a thread also creates its (empty) session; the
         // message itself still goes to the inbox below.
-        if ImEventPayload.threadStart(from: event) != nil {
+        if ImEventPayload.threadReference(from: event) != nil {
             openThreadSession(from: event, profile: profile)
         }
 
@@ -7189,59 +7208,123 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         )
     }
 
-    /// A message that starts a thread gets an empty session in its chat's folder,
-    /// named after the message, so the thread is pickable in the Sessions row before
-    /// anyone continues it. Nothing is sent to pi: the session stays empty until the
-    /// user opens it and writes.
+    /// A message in a thread gives that thread an empty session in its chat's
+    /// folder, named after what the thread is about, so it is pickable in the
+    /// Sessions row before anyone continues it. Nothing is sent to pi.
+    ///
+    /// The first event of a new thread is usually a **reply** ("ack", "ok"), so the
+    /// root is fetched once to name the session after the thread's subject instead
+    /// of its first answer.
     private func openThreadSession(from event: [String: Any], profile: String) {
         guard mode == .selfHost, !isPreviewMode else { return }
-        guard let thread = ImEventPayload.threadStart(from: event) else { return }
+        guard let thread = ImEventPayload.threadReference(from: event) else { return }
 
         if let known = imChats.threadSession(
             profile: profile,
             chatID: thread.chatID,
             threadID: thread.threadID
         ) {
-            debugLog("im thread session exists profile=\(profile) path=\(known)")
-            return
+            // A session file that was deleted is recreated; the mapping alone is not
+            // proof that the thread still has one.
+            if FileManager.default.fileExists(atPath: known) {
+                debugLog("im thread session exists profile=\(profile) path=\(known)")
+                return
+            }
+            debugLog("im thread session missing, recreating profile=\(profile) path=\(known)")
         }
+
+        // One job per thread: a burst of replies must not race into several
+        // sessions or root lookups.
+        guard imThreadJobs.insert(thread.threadID).inserted else { return }
 
         guard let folder = ensureChatFolder(
             chatID: thread.chatID,
             name: thread.chatName,
             profile: profile
-        ) else { return }
+        ) else {
+            imThreadJobs.remove(thread.threadID)
+            return
+        }
 
-        let title = ImEventPayload.sessionTitle(
+        let account = profiles.first(where: { $0.name == profile })?.im
+        let replyTitle = ImEventPayload.sessionTitle(
             from: thread.text,
             mentions: thread.mentions,
             threadID: thread.threadID
         )
-        guard let session = PiSessionStore.createEmptySession(in: folder, name: title) else {
-            debugLog("im thread session create failed profile=\(profile) folder=\(folder.path)")
+
+        func finish(_ title: String) {
+            defer { imThreadJobs.remove(thread.threadID) }
+            guard let session = PiSessionStore.createEmptySession(in: folder, name: title) else {
+                debugLog(
+                    "im thread session create failed profile=\(profile) folder=\(folder.path)"
+                )
+                return
+            }
+            imChats.setThreadSession(
+                session.path,
+                profile: profile,
+                chatID: thread.chatID,
+                threadID: thread.threadID
+            )
+            debugLog(
+                "im thread session created profile=\(profile) chat=\(thread.chatID) "
+                    + "thread=\(thread.threadID) root=\(thread.rootID) "
+                    + "name=\(title) path=\(session.path)"
+            )
+            // The new file belongs in the Sessions row right away when that folder
+            // is the visible tab's folder.
+            if profile == activeProfileName, activeRpcTab?.directory?.path == folder.path {
+                refreshSessionRow()
+            }
+            if profile == activeProfileName {
+                flashStatus("NEW THREAD · \(String(title.prefix(24)))", tone: .ok)
+            }
+            updateStatusItem()
+        }
+
+        // A reply that points at a different message has a root worth reading: that
+        // is the message the thread is actually about.
+        let rootID = thread.rootID
+        let hasRoot = !rootID.isEmpty && rootID != thread.messageID
+        guard hasRoot, let account else {
+            finish(replyTitle)
             return
         }
 
-        imChats.setThreadSession(
-            session.path,
-            profile: profile,
-            chatID: thread.chatID,
-            threadID: thread.threadID
-        )
-        debugLog(
-            "im thread session created profile=\(profile) chat=\(thread.chatID) "
-                + "thread=\(thread.threadID) name=\(title) path=\(session.path)"
-        )
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let title = self?.threadRootTitle(account: account, rootID: rootID)
+            DispatchQueue.main.async {
+                finish(title ?? replyTitle)
+            }
+        }
+    }
 
-        // The new file belongs in the Sessions row right away when that folder is
-        // the visible tab's folder.
-        if profile == activeProfileName, activeRpcTab?.directory?.path == folder.path {
-            refreshSessionRow()
+    /// Text of the message a thread was started on, for its session name.
+    private func threadRootTitle(account: ImAccount, rootID: String) -> String? {
+        let command = imCommand(
+            account,
+            "im +messages-mget --message-ids \(PiLauncher.shellQuote(rootID)) --format json"
+        )
+        let result = ImCLI.run(command, timeout: 8)
+        guard result.status == 0,
+              let json = imJSON(result.stdout),
+              let data = json["data"] as? [String: Any],
+              let messages = (data["messages"] ?? data["items"]) as? [[String: Any]],
+              let root = messages.first else {
+            debugLog(
+                "im thread root lookup failed root=\(rootID) status=\(result.status): "
+                    + "\(result.stderr.prefix(120))"
+            )
+            return nil
         }
-        if profile == activeProfileName {
-            flashStatus("NEW THREAD · \(String(title.prefix(24)))", tone: .ok)
-        }
-        updateStatusItem()
+        let text = (root["content"] as? String) ?? ""
+        let title = ImEventPayload.sessionTitle(
+            from: text,
+            mentions: ImEventPayload.mentionNames(from: root),
+            threadID: rootID
+        )
+        return title.isEmpty ? nil : title
     }
 
     // MARK: Thread sync (IM profiles)
@@ -7367,44 +7450,54 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// on once that window is used up.
     private static let syncPagesPerPress = 3
 
-    private func fetchThreads(
+    /// One page window of a channel's history.
+    private struct ThreadWindow {
+        let messages: [[String: Any]]
+        let complete: Bool
+        let nextToken: String
+        let pages: Int
+    }
+
+    /// Reads one window of `chatID`, optionally continuing from a cursor. A deep
+    /// window is many API calls, so the timeout is generous and 429s are retried.
+    private func fetchMessageWindow(
         profile: String,
         account: ImAccount,
-        folder: URL,
-        chatID: String
-    ) -> ThreadSyncOutcome {
+        chatID: String,
+        cursor: String?
+    ) -> ThreadWindow? {
         var command = imCommand(
             account,
             "im +chat-messages-list --chat-id \(PiLauncher.shellQuote(chatID)) "
                 + "--order desc --format json --page-all --page-size 50 "
                 + "--page-limit \(Self.syncPagesPerPress) --page-delay 120"
         )
-        // Continue where the last press stopped, so pressing again walks backwards
-        // through the channel instead of re-reading the same newest messages.
-        let cursor = imChats.chatCursor(profile: profile, chatID: chatID)
         if let cursor, !cursor.isEmpty {
             command += " --page-token \(PiLauncher.shellQuote(cursor))"
         }
 
-        var messages: [[String: Any]] = []
-        var complete = true
-        var nextCursor = ""
-        var pages = 0
         for attempt in 0..<3 {
-            // A deep window is many API calls; 60s covers a slow 400-message read.
+            // 60s covers a slow 150-message read.
             let result = ImCLI.run(command, timeout: 60)
             if result.status == 0,
                let json = imJSON(result.stdout),
                let data = json["data"] as? [String: Any],
                let items = data["messages"] as? [[String: Any]] {
-                messages = items
+                var complete = true
+                var nextToken = ""
+                var pages = 0
                 if let meta = json["meta"] as? [String: Any],
                    let pagination = meta["pagination"] as? [String: Any] {
                     complete = pagination["complete"] as? Bool ?? true
-                    nextCursor = pagination["next_token"] as? String ?? ""
+                    nextToken = pagination["next_token"] as? String ?? ""
                     pages = pagination["pages"] as? Int ?? 0
                 }
-                break
+                return ThreadWindow(
+                    messages: items,
+                    complete: complete,
+                    nextToken: nextToken,
+                    pages: pages
+                )
             }
             if result.isRateLimited, attempt < 2 {
                 debugLog("im sync messages rate limited, retrying")
@@ -7412,42 +7505,90 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 continue
             }
             debugLog("im sync messages failed status=\(result.status): \(result.stderr.prefix(200))")
-            return .failed(result.isRateLimited ? "rate limited" : "could not read the channel")
+            return nil
         }
+        return nil
+    }
 
-        // One entry per thread: the first message of a thread is its root, and its
-        // text is the session name. Threads already mapped are skipped, unless the
-        // session file was deleted since.
+    private func fetchThreads(
+        profile: String,
+        account: ImAccount,
+        folder: URL,
+        chatID: String
+    ) -> ThreadSyncOutcome {
+        let limit = account.syncThreadsPerPress
         var seen = Set<String>()
         var pending: [(threadID: String, title: String)] = []
         var skipped = 0
-        for message in messages {
-            guard let threadID = message["thread_id"] as? String, !threadID.isEmpty,
-                  seen.insert(threadID).inserted else { continue }
-            if let existing = imChats.threadSession(
-                profile: profile,
-                chatID: chatID,
-                threadID: threadID
-            ), FileManager.default.fileExists(atPath: existing) {
-                skipped += 1
-                continue
-            }
-            // The message list carries the same rendered `content` and `mentions`
-            // the live event does, so titles are cleaned the same way.
-            let text = (message["content"] as? String) ?? ""
-            pending.append((
-                threadID,
-                ImEventPayload.sessionTitle(
-                    from: text,
-                    mentions: ImEventPayload.mentionNames(from: message),
+        var messagesScanned = 0
+        var pages = 0
+
+        /// Collects the threads of one window, newest first, skipping the ones that
+        /// already have a session file.
+        func collect(_ messages: [[String: Any]]) {
+            for message in messages {
+                guard let threadID = message["thread_id"] as? String, !threadID.isEmpty,
+                      seen.insert(threadID).inserted else { continue }
+                if let existing = imChats.threadSession(
+                    profile: profile,
+                    chatID: chatID,
                     threadID: threadID
-                )
-            ))
+                ), FileManager.default.fileExists(atPath: existing) {
+                    skipped += 1
+                    continue
+                }
+                // The message list carries the same rendered `content` and
+                // `mentions` the live event does, so titles are cleaned the same way.
+                let text = (message["content"] as? String) ?? ""
+                pending.append((
+                    threadID,
+                    ImEventPayload.sessionTitle(
+                        from: text,
+                        mentions: ImEventPayload.mentionNames(from: message),
+                        threadID: threadID
+                    )
+                ))
+            }
         }
 
-        // Newest first: `pending` follows the channel order, so a small budget
-        // always takes the most recent threads.
-        let limit = account.syncThreadsPerPress
+        // The newest window is *always* read. Starting from the stored cursor meant a
+        // press after an earlier "go deeper" read walked further into the past and
+        // never saw the threads created since — new threads simply stopped appearing.
+        guard let newest = fetchMessageWindow(
+            profile: profile,
+            account: account,
+            chatID: chatID,
+            cursor: nil
+        ) else {
+            return .failed("could not read the channel")
+        }
+        messagesScanned += newest.messages.count
+        pages += newest.pages
+        collect(newest.messages)
+
+        // Older messages are only worth another request when this press's budget was
+        // not filled from the newest window, and only if an earlier press left a
+        // cursor pointing at them.
+        var complete = newest.complete
+        var cursorToStore = newest.complete ? "" : newest.nextToken
+        if pending.count <= limit,
+           let cursor = imChats.chatCursor(profile: profile, chatID: chatID),
+           !cursor.isEmpty,
+           let older = fetchMessageWindow(
+               profile: profile,
+               account: account,
+               chatID: chatID,
+               cursor: cursor
+           ) {
+            messagesScanned += older.messages.count
+            pages += older.pages
+            collect(older.messages)
+            complete = older.complete
+            cursorToStore = older.complete ? "" : older.nextToken
+        }
+
+        // Newest first: `pending` follows the channel order, so a small budget always
+        // takes the most recent threads.
         let taking = Array(pending.prefix(limit))
         var written: [(threadID: String, path: String)] = []
         for thread in taking {
@@ -7458,22 +7599,18 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
         imChats.setThreadSessions(written, profile: profile, chatID: chatID)
 
-        // The cursor only advances once this window has nothing left to give:
-        // stopping early on the budget must not skip the threads that were not
-        // taken yet — the next press re-reads the same window and takes the next
-        // chunk. A window that reached the oldest message clears the cursor so the
-        // following press starts at the newest message again.
-        let windowExhausted = pending.count <= taking.count
-        let more = !windowExhausted || (!complete && !nextCursor.isEmpty)
-        imChats.setChatCursor(
-            windowExhausted && !complete ? nextCursor : "",
-            profile: profile,
-            chatID: chatID
-        )
+        // When this window still has unseen threads beyond the budget, keep whatever
+        // cursor exists: there is still work in the newer pages. Otherwise this press
+        // consumed the window, so advance the cursor (or clear it at the end).
+        let filled = pending.count > taking.count
+        let more = filled || !complete
+        if !filled {
+            imChats.setChatCursor(cursorToStore, profile: profile, chatID: chatID)
+        }
 
         debugLog(
             "im sync profile=\(profile) chat=\(chatID) folder=\(folder.path) "
-                + "pages=\(pages) messages=\(messages.count) threads=\(pending.count) "
+                + "pages=\(pages) messages=\(messagesScanned) threads=\(pending.count) "
                 + "limit=\(limit) created=\(written.count) skipped=\(skipped) "
                 + "complete=\(complete) more=\(more)"
         )
@@ -7481,7 +7618,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             chatID: chatID,
             created: written.count,
             skipped: skipped,
-            messages: messages.count,
+            messages: messagesScanned,
             more: more
         )
     }

@@ -897,9 +897,13 @@ before anyone writes anything in it. Nothing is sent to pi: the session is creat
 on disk with a name and no messages, and the message itself still lands in the
 unread queue as usual.
 
-- Detection: the event carries a `thread_id` and no `root_id` (a reply inside the
-  thread has both). A `root_id` equal to the thread or the message's own id is
-  treated as a start, since Lark varies on that field.
+- Detection: any message carrying a `thread_id` means its thread exists. In a group
+  chat a thread is created by **replying** to a message, so the announcing event is
+  the reply — `thread_id` plus a `root_id`. Requiring "no root id" only worked in
+  topic chats and missed every new thread in a normal group.
+- On a reply the root message is fetched once (`+messages-mget`) so the session is
+  named after what the thread is about instead of its first "ack"; if that lookup
+  fails the reply's own text is used.
 - The session file is exactly what pi writes for an untouched session: a
   `version 3` header plus one `session_info` entry holding the name
   (see pi's `docs/session-format.md`), in
@@ -931,9 +935,12 @@ from the channel itself:
   to 2024). `sync = 5` in `profiles.conf` changes the budget (1…200).
 - Pressing ⟳ again continues with the next-newest threads that have no session yet;
   it does not re-read what it already created. The status pill says
-  `SYNCED 5 THREADS · OLDER REMAIN` while a channel has more. A press that reaches
-  the end of the scanned window (3 pages, 150 messages) stores a pagination cursor,
-  so the following press continues further back instead of starting over.
+  `SYNCED 5 THREADS · OLDER REMAIN` while a channel has more.
+- Every press reads the **newest window first** (3 pages, 150 messages), so threads
+  created since the last press are always picked up; the stored pagination cursor is
+  only used for a second, older window when the newest one did not fill the budget.
+  (Reading only from the cursor meant new threads stopped appearing once one deep
+  press had run.)
 - The channel is the one bound to the active tab's folder. A folder created from a
   chat name (`<root>/Project 1965`) binds automatically by matching the bot's chat
   list; otherwise a small menu of the bot's channels appears once, and the pick is
