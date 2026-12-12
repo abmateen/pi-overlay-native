@@ -317,6 +317,10 @@ final class FooterView: NSView {
     /// the meter looks like it dropped by itself.
     var compactedFrom: Int?
     var compactedTo: Int?
+    /// Time to the turn's first token, drawn left of the rate: `⚡1.2s` once measured,
+    /// `⏳3s` while still waiting. This is the number a local model makes obvious.
+    var firstTokenText: String?
+    var firstTokenIsWaiting = false
 
     private static let font = Theme.mono(11, .medium)
     private static let meterWidth: CGFloat = 56
@@ -384,13 +388,21 @@ final class FooterView: NSView {
             savedString = text
             savedWidth = text.size(withAttributes: savedAttrs).width
         }
+        let firstAttrs: [NSAttributedString.Key: Any] = [
+            .font: Self.font,
+            .foregroundColor: firstTokenIsWaiting ? Theme.warn : Theme.textSecondary,
+        ]
+        let firstString = (firstTokenText ?? "") as NSString
+        let firstWidth = firstTokenText == nil ? 0 : firstString.size(withAttributes: firstAttrs).width
         let contextWidth = contextString.size(withAttributes: neutral).width
         let rateWidth = rateString.size(withAttributes: rateAttrs).width
         let gap: CGFloat = 9
+        // The rate stays pinned right; the first-token clock sits just left of it.
+        let rightWidth = rateWidth + (firstWidth > 0 ? gap + firstWidth : 0)
 
         // Drop the meter when the window is too narrow for meter + both texts.
         let showMeter = bounds.width >= Self.inset + Self.meterWidth + gap
-            + contextWidth + (savedWidth > 0 ? gap + savedWidth : 0) + 18 + rateWidth + Self.inset
+            + contextWidth + (savedWidth > 0 ? gap + savedWidth : 0) + 18 + rightWidth + Self.inset
         let textTop = (height - (Self.font.ascender - Self.font.descender)) / 2
 
         var x = Self.inset
@@ -420,8 +432,17 @@ final class FooterView: NSView {
 
         contextString.draw(at: NSPoint(x: x, y: textTop), withAttributes: neutral)
         if let savedString,
-           x + contextWidth + gap + savedWidth + 18 <= bounds.width - Self.inset - rateWidth {
+           x + contextWidth + gap + savedWidth + 18 <= bounds.width - Self.inset - rightWidth {
             savedString.draw(at: NSPoint(x: x + contextWidth + gap, y: textTop), withAttributes: savedAttrs)
+        }
+        if firstWidth > 0 {
+            firstString.draw(
+                at: NSPoint(
+                    x: bounds.width - Self.inset - rateWidth - gap - firstWidth,
+                    y: textTop
+                ),
+                withAttributes: firstAttrs
+            )
         }
         rateString.draw(
             at: NSPoint(x: bounds.width - Self.inset - rateWidth, y: textTop),
@@ -10963,6 +10984,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             tab.firstTokenAt = nil
             tab.timeToFirstToken = nil
             startActivityTicker()
+            updateFooter()
             tab.rawText = ""
             tab.tape = []
             clearAttachments()
@@ -11309,7 +11331,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 + String(format: "%.2fs", tab.timeToFirstToken ?? 0)
         )
         refreshStatusClock()
-        if isActive { updateSendButton() }
+        if isActive {
+            updateFooter()
+            updateSendButton()
+        }
     }
 
     /// `⚡1.2s` once measured, `⏳3s` while still waiting, empty when idle.
@@ -11365,8 +11390,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let rate = estimated ?? tab?.tokensPerSecond ?? eventTokensPerSecond
         let compactedFrom = tab?.compactedBefore
         let compactedTo = tab?.compactedAfter
+        let firstToken = tab.map(Self.firstTokenLabel(for:)) ?? ""
+        let waiting = tab?.timeToFirstToken == nil && tab?.status == .processing
 
         let signature = [
+            firstToken,
             tokens.map { String($0) } ?? "-",
             window.map { String($0) } ?? "-",
             rate.map { String(format: "%.1f", $0) } ?? "-",
@@ -11385,13 +11413,20 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         footerView.rateIsEstimated = estimated != nil
         footerView.compactedFrom = compactedFrom
         footerView.compactedTo = compactedTo
+        footerView.firstTokenText = firstToken.isEmpty ? nil : firstToken
+        footerView.firstTokenIsWaiting = waiting
 
-        var tip = "Context usage and output token rate"
+        var tip = "Context usage, first-token time and output token rate"
         if let tokens, let window, window > 0 {
             tip += " — \(tokens) of \(window) tokens (\(Int((Double(tokens) / Double(window)) * 100))%)"
         }
         if let compactedFrom, let compactedTo, compactedFrom > compactedTo {
             tip += " · last compaction \(compactedFrom) → \(compactedTo) tokens"
+        }
+        if let seconds = tab?.timeToFirstToken {
+            tip += String(format: " · first token %.1fs after the prompt", seconds)
+        } else if waiting, let sent = tab?.promptSentAt {
+            tip += String(format: " · waiting %.0fs for the first token", Date().timeIntervalSince(sent))
         }
         if let rate {
             tip += " · \(String(format: "%.1f", rate)) tokens/s"
@@ -11487,6 +11522,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 return
             }
             self.refreshStatusClock()
+            self.updateFooter()
             // Only the pill: re-rendering the panel every second would reset its
             // scroll position and any selection the user is making.
             if self.activeRpcTab?.activeTool != nil,
@@ -13326,6 +13362,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         tab.contextTokens = 60124
         tab.contextWindow = 200000
         tab.tokensPerSecond = 14.2
+        // Seed a measured first-token time so the footer's clock is exercised too.
+        tab.timeToFirstToken = 1.24
         // Seed a compaction result so the footer's `↓` marker is exercised too.
         tab.compactedBefore = 118000
         tab.compactedAfter = 60124
