@@ -3296,6 +3296,42 @@ final class ImChatStore {
     }
 }
 
+/// A tool pi is executing right now, for the status pill and the thinking panel.
+///
+/// RPC streams `tool_execution_start` / `tool_execution_end` with `toolCallId`,
+/// `toolName` and the call's `args`; between them the agent is not generating
+/// anything, so without this the UI looks frozen for the whole tool call.
+struct ToolActivity {
+    let callID: String
+    let name: String
+    let summary: String
+    let startedAt: Date
+
+    /// One short line describing the call: the command for `bash`, the path for
+    /// read/write/edit, the pattern for a search — trimmed to fit a pill.
+    static func describe(name: String, args: [String: Any]?) -> String {
+        let keys = ["command", "pattern", "query", "path", "file_path", "url", "title"]
+        var raw = ""
+        for key in keys {
+            if let value = args?[key] as? String, !value.isEmpty { raw = value; break }
+        }
+        if raw.isEmpty {
+            raw = (args ?? [:])
+                .compactMap { $0.value as? String }
+                .first(where: { !$0.isEmpty }) ?? ""
+        }
+        let line = raw
+            .split(whereSeparator: { $0.isNewline })
+            .first
+            .map(String.init) ?? raw
+        let cleaned = line
+            .replacingOccurrences(of: "`", with: "'")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.count <= 60 ? cleaned : String(cleaned.prefix(59)) + "…"
+    }
+}
+
 /// One saved pi conversation on disk.
 struct PiSessionInfo {
     let path: String
@@ -5061,6 +5097,9 @@ final class RpcTab {
     var compactedAfter: Int?
     var assistantText = ""
     var streamingText = ""
+    /// The tool running right now, if any. Cleared by its `tool_execution_end`.
+    var activeTool: ToolActivity?
+
     /// Thinking/reasoning for the current turn and the live stream.
     var thinkingText = ""
     var streamingThinking = ""
@@ -6324,6 +6363,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 statusLabel.textColor = .systemOrange
             } else if tab.directory == nil {
                 statusLabel.stringValue = "SELECT PROJECT"
+                statusLabel.textColor = .systemOrange
+            } else if let tool = tab.activeTool {
+                // A tool call is a held status too: pi streams nothing until the
+                // command returns.
+                statusLabel.stringValue = "RUNNING \(tool.name.uppercased())"
                 statusLabel.textColor = .systemOrange
             } else if tab.session == nil, tab.exitStatus != nil {
                 statusLabel.stringValue = tab.isRemote ? "SSH/PI EXITED" : "PI EXITED"
@@ -9281,6 +9325,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         tab.thinkingText = ""
         tab.streamingThinking = ""
         tab.lastError = nil
+        tab.activeTool = nil
         tab.latestAnswerText = ""
         tab.responseText = ""
         tab.responseExpanded = false
@@ -9637,6 +9682,39 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                     + "thinking=\(tab.thinkingText.count) show=\(tab.showThinking)"
             )
 
+        case "tool_execution_start":
+            let name = record["toolName"] as? String ?? "tool"
+            let args = record["args"] as? [String: Any]
+            tab.activeTool = ToolActivity(
+                callID: record["toolCallId"] as? String ?? "",
+                name: name,
+                summary: ToolActivity.describe(name: name, args: args),
+                startedAt: Date()
+            )
+            debugLog("rpc tool start tab=\(tabTitle(tab)) name=\(name) args=\(tab.activeTool?.summary ?? "")")
+            startToolTicker()
+            if isActive {
+                updateResponseButton()
+                showIdleStatus()
+                if responseExpanded { scheduleLiveResponseRender() }
+            }
+
+        case "tool_execution_end":
+            let callID = record["toolCallId"] as? String ?? ""
+            if tab.activeTool == nil || callID.isEmpty || tab.activeTool?.callID == callID {
+                let seconds = tab.activeTool.map { Int(Date().timeIntervalSince($0.startedAt)) } ?? 0
+                debugLog(
+                    "rpc tool end tab=\(tabTitle(tab)) name=\(tab.activeTool?.name ?? "-") "
+                        + "seconds=\(seconds) error=\(record["isError"] as? Bool == true)"
+                )
+                tab.activeTool = nil
+                if isActive {
+                    updateResponseButton()
+                    showIdleStatus()
+                    if responseExpanded { scheduleLiveResponseRender() }
+                }
+            }
+
         case "message_start":
             if (record["message"] as? [String: Any])?["role"] as? String == "assistant" {
                 tab.responseStartedAt = Date()
@@ -9695,6 +9773,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             }
 
         case "message_end":
+            // A turn cannot end with a tool still "running"; losing the end event
+            // (aborted call, provider error) must not leave the pill stuck.
+            if (record["message"] as? [String: Any])?["role"] as? String == "assistant" {
+                tab.activeTool = nil
+            }
             if let message = record["message"] as? [String: Any],
                let role = message["role"] as? String {
                 let text = RpcSession.messageText(from: message)
@@ -11019,7 +11102,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         // answer so the thinking toggle can be armed ahead of a turn.
         let visible = !isMinimized && !isCompact && (isSelfMode || !responseText.isEmpty)
         responseButton.isHidden = !visible
-        responseButton.title = responseExpanded ? "▾  Response" : "▸  Response"
+        var caption = responseExpanded ? "▾  Response" : "▸  Response"
+        if let tool = activeRpcTab?.activeTool {
+            // Visible even with the panel collapsed: the call is what the turn is
+            // waiting on.
+            caption += " · \(tool.name) \(max(0, Int(Date().timeIntervalSince(tool.startedAt))))s"
+        }
+        responseButton.title = caption
         responseDivider.isHidden = !visible
         responseCopyButton.isHidden = !visible
         responseDownloadButton.isHidden = !visible
@@ -11075,6 +11164,29 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         layoutViews()
     }
 
+    /// Refreshes the elapsed time of a running tool while no deltas arrive. One
+    /// timer for the whole controller; it stops itself when nothing is running.
+    private var toolTicker: Timer?
+
+    private func startToolTicker() {
+        guard toolTicker == nil else { return }
+        toolTicker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let running = self.rpcTabs.contains { $0.activeTool != nil }
+                || self.profileRuntime.values.contains { runtime in
+                    runtime.tabs.contains { $0.activeTool != nil }
+                }
+            if !running {
+                self.toolTicker?.invalidate()
+                self.toolTicker = nil
+                return
+            }
+            guard self.activeRpcTab?.activeTool != nil else { return }
+            self.updateResponseButton()
+            if self.responseExpanded { self.renderMarkdown() }
+        }
+    }
+
     private var liveRenderScheduled = false
 
     /// Coalesces the high-frequency thinking/text deltas into ~12 fps renders.
@@ -11108,8 +11220,16 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             thinking: thinking,
             answer: answer,
             processing: processing,
-            showThinking: tab.showThinking
+            showThinking: tab.showThinking,
+            toolLine: processing ? tab.activeTool.map(Self.toolLine(for:)) : nil
         )
+    }
+
+    /// `⚙ bash · ls -la /tmp · 12s` for the panel and the Response row.
+    static func toolLine(for tool: ToolActivity) -> String {
+        let seconds = max(0, Int(Date().timeIntervalSince(tool.startedAt)))
+        let args = tool.summary.isEmpty ? "" : " · \(tool.summary)"
+        return "⚙ \(tool.name)\(args) · \(seconds)s"
     }
 
     /// The response panel's text. A Thinking section only exists when there is
@@ -11121,22 +11241,33 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         thinking: String,
         answer: String,
         processing: Bool,
-        showThinking: Bool
+        showThinking: Bool,
+        toolLine: String? = nil
     ) -> String {
         guard showThinking else { return answer }
 
         var sections: [String] = []
-        if !thinking.isEmpty {
+        if let toolLine, !toolLine.isEmpty {
+            // What pi is doing right now, above the reasoning it produced before the
+            // call. A running tool is why the turn looks idle.
+            var body = "_" + toolLine + "_"
+            if !thinking.isEmpty { body += "\n\n" + thinking }
+            sections.append("### Thinking\n\n" + body)
+        } else if !thinking.isEmpty {
             sections.append("### Thinking\n\n" + thinking)
         }
         if !answer.isEmpty {
             sections.append("### Response\n\n" + answer)
         } else if processing {
-            sections.append(
-                thinking.isEmpty
-                    ? "### Response\n\n_Waiting for the model…_"
-                    : "### Response\n\n_Generating…_"
-            )
+            let waiting: String
+            if toolLine != nil {
+                waiting = "_Waiting for the tool…_"
+            } else if thinking.isEmpty {
+                waiting = "_Waiting for the model…_"
+            } else {
+                waiting = "_Generating…_"
+            }
+            sections.append("### Response\n\n" + waiting)
         }
         return sections.joined(separator: "\n\n---\n\n")
     }
@@ -12902,6 +13033,27 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                     try? data.write(to: URL(fileURLWithPath: path + ".palette.png"))
                 }
             }
+        }
+        if ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_TOOL"] == "1" {
+            // A tool call in flight: the response row caption and the thinking
+            // panel's tool line are the only places it shows up.
+            tab.activeTool = ToolActivity(
+                callID: "preview",
+                name: "bash",
+                summary: "ssh -o ConnectTimeout=90 p1965-stg-gw 'bash -s'",
+                startedAt: Date().addingTimeInterval(-12)
+            )
+            tab.status = .processing
+            tab.showThinking = true
+            keyTape.agentStatus = .processing
+            responseExpanded = true
+            responseUserCollapsed = false
+            tab.responseExpanded = true
+            tab.responseUserCollapsed = false
+            showIdleStatus()
+            updateResponseButton()
+            renderTabResponse(tab)
+            debugLog("preview tool display=\(displayText(for: tab))")
         }
         if ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_THINKING"] == "1" {
             tab.showThinking = true
