@@ -7589,6 +7589,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 debugLog(
                     "im session exists profile=\(profile) mentioned=\(mentioned) path=\(known)"
                 )
+                // A mention is a request for attention: the conversation already has a
+                // session, so show it instead of silently doing nothing.
+                if mentioned {
+                    focusMentionedSession(
+                        path: known,
+                        profile: profile,
+                        chatID: conversation.chatID
+                    )
+                }
                 return
             }
             debugLog("im session missing, recreating profile=\(profile) path=\(known)")
@@ -7676,6 +7685,43 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 finish(root?.title ?? replyTitle, link: root?.link ?? "")
             }
         }
+    }
+
+    /// Brings an already-existing session to the front when a mention lands on it.
+    ///
+    /// Only for the profile that is on screen, and never mid-turn: activating a tab or
+    /// switching its session restarts pi, which would abort whatever was running.
+    private func focusMentionedSession(path: String, profile: String, chatID: String) {
+        guard profile == activeProfileName else { return }
+        guard let folder = imChats.chatFolder(profile: profile, chatID: chatID) else { return }
+        let key = TabLocationCodec.encode(host: nil, path: folder.path)
+        guard let tab = rpcTabs.first(where: { $0.locationKey == key }) else { return }
+
+        let busy = tab.isCompacting
+            || tab.status == .processing
+            || (tab.session?.isStreaming ?? false)
+        if busy {
+            debugLog("im mention busy, not switching tab=\(tabTitle(tab))")
+            flashStatus("MENTION · BUSY", tone: .warn)
+            return
+        }
+
+        if tab.id != activeRpcTabID {
+            activateRpcTab(tab)
+        }
+        if tab.sessionFile != path {
+            if let session = tab.session, session.isRunning {
+                // In-process switch: pi loads the session without a restart.
+                session.switchToSession(path: path)
+            } else if let directory = tab.directory {
+                tab.sessionFile = path
+                startRpcSession(in: tab, directory: directory)
+            }
+        }
+        let name = (path as NSString).lastPathComponent
+        debugLog("im mention focus profile=\(profile) path=\(path)")
+        flashStatus("MENTION · \(String(name.prefix(22)))", tone: .ok)
+        updateStatusItem()
     }
 
     /// Whether the event @mentions this profile's bot, using the cached bot id (or the

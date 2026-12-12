@@ -950,7 +950,12 @@ messages, and the message itself still lands in the unread queue as usual.
   what mentioning your own bot looks like — those are still kept out of the unread
   inbox (no echo of our own text), but they do open the session.
 - Mention detection matches *this profile's* bot only: an `@iq` mention needs an `iq`
-  IM profile with its own stream, since the open id belongs to that app. Its metadata records `via = mention`. Detection compares
+  IM profile with its own stream, since the open id belongs to that app.
+- A mention in a conversation that **already has a session** — a reply inside a thread
+  that was opened earlier — brings that session to the front instead of creating a
+  second one: the tab for that chat is activated and, if it was showing another
+  session, switched to it through `switch_session` (or a restart when the child is not
+  running). Never mid-turn: then it only flashes `MENTION · BUSY`. Its metadata records `via = mention`. Detection compares
   `mentions[].id` with the bot's own open id, which is learned once per profile from
   the chat's bot list (`+chat-members-list --member-types bot` reports `app_id` beside
   `member_id`) and cached in `im-chats.json` under `bots`; `bot = ou_…` in
