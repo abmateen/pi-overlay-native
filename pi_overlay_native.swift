@@ -11104,21 +11104,41 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             ? (tab.streamingText.isEmpty ? tab.responseText : tab.streamingText)
             : tab.responseText
 
-        guard tab.showThinking else {
-            return tab.responseText
-        }
-        if thinking.isEmpty && !processing {
-            return tab.responseText
-        }
+        return Self.responseDisplayText(
+            thinking: thinking,
+            answer: answer,
+            processing: processing,
+            showThinking: tab.showThinking
+        )
+    }
 
-        var output = "### Thinking\n\n"
-            + (thinking.isEmpty ? "_Waiting for reasoning…_" : thinking)
-        if !answer.isEmpty {
-            output += "\n\n---\n\n### Response\n\n" + answer
-        } else if processing {
-            output += "\n\n---\n\n### Response\n\n_Generating…_"
+    /// The response panel's text. A Thinking section only exists when there is
+    /// reasoning to show: a section with a "Waiting for reasoning…" placeholder used
+    /// to stay on screen for the whole turn with models that never stream reasoning
+    /// (many llama.cpp setups, or a model that decides not to think), which read as
+    /// a stuck request even while the answer was arriving below it.
+    static func responseDisplayText(
+        thinking: String,
+        answer: String,
+        processing: Bool,
+        showThinking: Bool
+    ) -> String {
+        guard showThinking else { return answer }
+
+        var sections: [String] = []
+        if !thinking.isEmpty {
+            sections.append("### Thinking\n\n" + thinking)
         }
-        return output
+        if !answer.isEmpty {
+            sections.append("### Response\n\n" + answer)
+        } else if processing {
+            sections.append(
+                thinking.isEmpty
+                    ? "### Response\n\n_Waiting for the model…_"
+                    : "### Response\n\n_Generating…_"
+            )
+        }
+        return sections.joined(separator: "\n\n---\n\n")
     }
 
     /// Thinking for the current/latest turn, or the selected historical one.
