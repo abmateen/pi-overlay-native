@@ -3346,6 +3346,12 @@ final class ImChatStore {
     }
 }
 
+/// Which first token a turn is being timed against.
+enum RpcStreamToken {
+    case thinking
+    case text
+}
+
 /// A tool pi is executing right now, for the status pill and the thinking panel.
 ///
 /// RPC streams `tool_execution_start` / `tool_execution_end` with `toolCallId`,
@@ -5280,12 +5286,15 @@ final class RpcTab {
     var tokensPerSecond: Double?
     /// Wall clock when this tab's assistant response started, for the live rate.
     var responseStartedAt: Date?
-    /// When the prompt was handed to pi and when its first token came back, so the
-    /// status bar can show how long the model took to start answering.
+    /// When the prompt was handed to pi, and when the first *thinking* and the first
+    /// *answer* token came back. Both are kept because the two are what the eye waits
+    /// for depending on the view: with the thinking panel open the reasoning is the
+    /// first visible output, with it closed only the answer is.
     var promptSentAt: Date?
-    var firstTokenAt: Date?
-    /// Frozen time-to-first-token of the latest turn.
-    var timeToFirstToken: TimeInterval?
+    var firstThinkingAt: Date?
+    var firstTextAt: Date?
+    var timeToFirstThinking: TimeInterval?
+    var timeToFirstText: TimeInterval?
     /// Output streamed so far this turn. Providers only report usage in the final
     /// chunk, so a live rate has to come from what has actually streamed.
     var streamedChars = 0
@@ -8256,8 +8265,12 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         else if done > 0 { text += " — \(done) completed" }
 
         if let tab = activeRpcTab {
-            if let seconds = tab.timeToFirstToken {
-                text += String(format: "\n%@: first token %.1fs", tab.displayName, seconds)
+            let seconds = tab.showThinking
+                ? (tab.timeToFirstThinking ?? tab.timeToFirstText)
+                : tab.timeToFirstText
+            if let seconds {
+                let what = tab.showThinking ? "first thought" : "first answer token"
+                text += String(format: "\n%@: %@ %.1fs", tab.displayName, what, seconds)
             } else if tab.status == .processing, let sent = tab.promptSentAt {
                 text += String(
                     format: "\n%@: waiting %.0fs", tab.displayName, Date().timeIntervalSince(sent)
@@ -9568,8 +9581,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         tab.activeTool = nil
         tab.turnSegments = []
         tab.promptSentAt = nil
-        tab.firstTokenAt = nil
-        tab.timeToFirstToken = nil
+        tab.firstThinkingAt = nil
+        tab.firstTextAt = nil
+        tab.timeToFirstThinking = nil
+        tab.timeToFirstText = nil
         tab.latestAnswerText = ""
         tab.responseText = ""
         tab.responseExpanded = false
@@ -9886,11 +9901,19 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             tab.streamingThinking = ""
             tab.turnSegments = []
             tab.lastError = nil
-            tab.firstTokenAt = nil
-            tab.timeToFirstToken = nil
+            tab.firstThinkingAt = nil
+            tab.firstTextAt = nil
+            tab.timeToFirstThinking = nil
+            tab.timeToFirstText = nil
             // A turn can also start without this overlay sending the prompt (a queued
-            // follow-up, a resumed run), so the clock starts here too.
-            if tab.promptSentAt == nil { tab.promptSentAt = Date() }
+            // follow-up, a resumed run). Those get a fresh stamp here, otherwise the
+            // clock would measure from a prompt sent minutes ago; a turn that follows
+            // our own send keeps that send's stamp, which is milliseconds earlier.
+            if let sent = tab.promptSentAt, Date().timeIntervalSince(sent) < 1.0 {
+                // stamped by the send that caused this run
+            } else {
+                tab.promptSentAt = Date()
+            }
             startActivityTicker()
             tab.responseStartedAt = nil
             tab.tokensPerSecond = nil
@@ -10026,7 +10049,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                           let delta = update["delta"] as? String {
                     tab.streamingThinking += delta
                     appendThinking(delta, tab: tab)
-                    noteFirstToken(tab: tab, isActive: isActive)
+                    noteFirstToken(kind: .thinking, tab: tab, isActive: isActive)
                     noteStreamDelta(delta, tab: tab, isActive: isActive)
                     if isActive && tab.showThinking {
                         ensureThinkingPanelOpen(tab)
@@ -10043,7 +10066,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 } else if updateType == "text_delta",
                           let delta = update["delta"] as? String {
                     tab.streamingText += delta
-                    noteFirstToken(tab: tab, isActive: isActive)
+                    noteFirstToken(kind: .text, tab: tab, isActive: isActive)
                     noteStreamDelta(delta, tab: tab, isActive: isActive)
                     if isActive && tab.showThinking {
                         scheduleLiveResponseRender()
@@ -10981,8 +11004,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
             tab.status = .processing
             tab.promptSentAt = Date()
-            tab.firstTokenAt = nil
-            tab.timeToFirstToken = nil
+            tab.firstThinkingAt = nil
+            tab.firstTextAt = nil
+            tab.timeToFirstThinking = nil
+            tab.timeToFirstText = nil
             startActivityTicker()
             updateFooter()
             tab.rawText = ""
@@ -11318,17 +11343,31 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// final chunk, so during a turn this is the only number that can move.
     private static let charsPerToken = 4.0
 
-    /// Records the first token of a turn once. Measured from the moment the prompt
-    /// was written to pi, so it includes queueing and the provider's prefill — which
-    /// is what "how long until it answered" means from the outside.
-    private func noteFirstToken(tab: RpcTab, isActive: Bool) {
-        guard tab.firstTokenAt == nil, let sent = tab.promptSentAt else { return }
+    /// Records the first thinking and the first answer token of a turn, each once,
+    /// measured from the moment the prompt was written to pi — so queueing and the
+    /// provider's prefill are included, which is what the wait feels like.
+    private func noteFirstToken(kind: RpcStreamToken, tab: RpcTab, isActive: Bool) {
+        guard let sent = tab.promptSentAt else { return }
         let now = Date()
-        tab.firstTokenAt = now
-        tab.timeToFirstToken = now.timeIntervalSince(sent)
+        var measured = false
+        switch kind {
+        case .thinking:
+            if tab.firstThinkingAt == nil {
+                tab.firstThinkingAt = now
+                tab.timeToFirstThinking = now.timeIntervalSince(sent)
+                measured = true
+            }
+        case .text:
+            if tab.firstTextAt == nil {
+                tab.firstTextAt = now
+                tab.timeToFirstText = now.timeIntervalSince(sent)
+                measured = true
+            }
+        }
+        guard measured else { return }
         debugLog(
-            "rpc first token tab=\(tabTitle(tab)) ttft="
-                + String(format: "%.2fs", tab.timeToFirstToken ?? 0)
+            "rpc first \(kind == .thinking ? "thinking" : "text") token tab=\(tabTitle(tab)) ttft="
+                + String(format: "%.2fs", now.timeIntervalSince(sent))
         )
         refreshStatusClock()
         if isActive {
@@ -11337,9 +11376,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
     }
 
-    /// `⚡1.2s` once measured, `⏳3s` while still waiting, empty when idle.
+    /// `⚡1.2s` for the first output the current view would show, `⏳3s` while that is
+    /// still on its way, empty when idle. The thinking panel decides which token
+    /// counts: with it open the reasoning is the first thing on screen, with it closed
+    /// only the answer is.
     static func firstTokenLabel(for tab: RpcTab) -> String {
-        if let seconds = tab.timeToFirstToken {
+        let measured = tab.showThinking
+            ? (tab.timeToFirstThinking ?? tab.timeToFirstText)
+            : tab.timeToFirstText
+        if let seconds = measured {
             return String(format: "⚡%.1fs", seconds)
         }
         guard tab.status == .processing, let sent = tab.promptSentAt else { return "" }
@@ -11391,7 +11436,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let compactedFrom = tab?.compactedBefore
         let compactedTo = tab?.compactedAfter
         let firstToken = tab.map(Self.firstTokenLabel(for:)) ?? ""
-        let waiting = tab?.timeToFirstToken == nil && tab?.status == .processing
+        let waiting = tab.map { Self.firstTokenLabel(for: $0).hasPrefix("⏳") } ?? false
 
         let signature = [
             firstToken,
@@ -11423,10 +11468,20 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if let compactedFrom, let compactedTo, compactedFrom > compactedTo {
             tip += " · last compaction \(compactedFrom) → \(compactedTo) tokens"
         }
-        if let seconds = tab?.timeToFirstToken {
-            tip += String(format: " · first token %.1fs after the prompt", seconds)
-        } else if waiting, let sent = tab?.promptSentAt {
-            tip += String(format: " · waiting %.0fs for the first token", Date().timeIntervalSince(sent))
+        if let tab {
+            let seconds = tab.showThinking
+                ? (tab.timeToFirstThinking ?? tab.timeToFirstText)
+                : tab.timeToFirstText
+            if let seconds {
+                let what = tab.showThinking ? "first thought" : "first answer token"
+                tip += String(format: " · %@ %.1fs after the prompt", what, seconds)
+            } else if waiting, let sent = tab.promptSentAt {
+                tip += String(
+                    format: " · waiting %.0fs for the %@",
+                    Date().timeIntervalSince(sent),
+                    tab.showThinking ? "first thought" : "first answer token"
+                )
+            }
         }
         if let rate {
             tip += " · \(String(format: "%.1f", rate)) tokens/s"
@@ -11473,6 +11528,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     @objc private func toggleThinking() {
         guard mode == .selfHost, let tab = activeRpcTab else { return }
         tab.showThinking.toggle()
+        // The clock's meaning depends on the view, so it has to be recomputed.
+        updateFooter()
+        refreshStatusClock()
         if tab.showThinking {
             // A deliberate toggle should reveal the panel even if the user
             // collapsed it earlier.
@@ -13363,7 +13421,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         tab.contextWindow = 200000
         tab.tokensPerSecond = 14.2
         // Seed a measured first-token time so the footer's clock is exercised too.
-        tab.timeToFirstToken = 1.24
+        tab.timeToFirstThinking = 1.24
+        tab.timeToFirstText = 3.6
         // Seed a compaction result so the footer's `↓` marker is exercised too.
         tab.compactedBefore = 118000
         tab.compactedAfter = 60124

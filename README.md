@@ -164,7 +164,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **✉ badge** | Unread chat messages received while a profile's stream is running; the menu-bar profile list and the profile button tooltip show the count and the newest line |
 | **Copy Newest Chat Message** | Profile menu, when messages are waiting: put the newest one on the clipboard. Nothing is inserted into the prompt box by itself |
 | **Clear Chat Messages (n)** | Profile menu: drop the queued chat messages for the active profile |
-| **Footer clock** | `⏳3s` while the active tab waits for its first token, `⚡1.2s` once measured, drawn left of the tok/s number |
+| **Footer clock** | `⏳3s` while the active tab waits for its first visible output, `⚡1.2s` once measured (first thought with 💡 on, first answer token with it off), drawn left of the tok/s number |
 | **Menu-bar icon** | Pending/completed status across profiles, the same first-token clock, and per-tab clocks in the menu. **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
 | **Tab strip** | Switch between independent RPC sessions; **＋** opens a new tab |
 | **Cmd + V** | Paste at the caret (leading/trailing newlines are trimmed) |
@@ -199,10 +199,15 @@ The bottom strip shows two numbers for the active tab:
   window, e.g. `60.1k / 200k`, with a small meter that turns amber past 70% and
   red past 85%;
 - **first-token clock** — left of the rate: `⏳3s` counts up from the moment the
-  prompt was handed to pi until the first thinking or text token arrives, then
-  freezes as `⚡1.2s` for the rest of the turn (orange while waiting, secondary once
-  measured). It includes queueing and provider prefill, which is the wait a local
-  llama.cpp model makes obvious; the tooltip spells it out.
+  prompt was handed to pi until the first output *that the current view shows*
+  arrives, then freezes as `⚡1.2s` for the rest of the turn (orange while waiting,
+  secondary once measured). With the 💡 thinking panel open that is the first
+  reasoning token; with it closed it is the first **answer** token, because that is
+  the first thing you can see — a thinking model can reason for a long time before
+  its answer starts, and timing the reasoning there would report a number much
+  smaller than the wait. Toggling 💡 re-reads whichever applies. It includes queueing
+  and provider prefill, which is the wait a local llama.cpp model makes obvious; the
+  tooltip says `first thought` or `first answer token`.
 - **token rate** — output tokens per second for the turn that is generating, or
   for the last one while idle. It reads in the accent colour while streaming and
   in the secondary colour once the turn has settled.
