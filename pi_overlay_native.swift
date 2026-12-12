@@ -5259,6 +5259,12 @@ final class RpcTab {
     var tokensPerSecond: Double?
     /// Wall clock when this tab's assistant response started, for the live rate.
     var responseStartedAt: Date?
+    /// When the prompt was handed to pi and when its first token came back, so the
+    /// status bar can show how long the model took to start answering.
+    var promptSentAt: Date?
+    var firstTokenAt: Date?
+    /// Frozen time-to-first-token of the latest turn.
+    var timeToFirstToken: TimeInterval?
     /// Output streamed so far this turn. Providers only report usage in the final
     /// chunk, so a live rate has to come from what has actually streamed.
     var streamedChars = 0
@@ -8133,21 +8139,19 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         updateStatusItem()
     }
 
-    private func updateStatusItem() {
-        guard let statusItem else { return }
-
+    /// Per-profile tab lists and the busy/finished counts, without building a menu.
+    private func statusSnapshot() -> (
+        rows: [(name: String, tabs: [RpcTab])], processing: Int, done: Int
+    ) {
         var processing = 0
         var done = 0
         var rows: [(name: String, tabs: [RpcTab])] = []
 
         if mode == .selfHost {
             for profile in profiles {
-                let tabs: [RpcTab]
-                if profile.name == activeProfileName {
-                    tabs = rpcTabs
-                } else {
-                    tabs = profileRuntime[profile.name]?.tabs ?? []
-                }
+                let tabs = profile.name == activeProfileName
+                    ? rpcTabs
+                    : (profileRuntime[profile.name]?.tabs ?? [])
                 rows.append((profile.name, tabs))
                 processing += tabs.filter { $0.status == .processing }.count
                 done += tabs.filter { $0.status == .done }.count
@@ -8156,10 +8160,33 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             if keyTape.agentStatus == .processing { processing = 1 }
             else if keyTape.agentStatus == .done { done = 1 }
         }
+        return (rows, processing, done)
+    }
 
-        statusItem.button?.image = statusImage(processing: processing, done: done)
-        statusItem.button?.toolTip = statusTooltip(processing: processing, done: done)
-        statusItem.menu = statusMenu(rows: rows, processing: processing, done: done)
+    private func updateStatusItem() {
+        guard statusItem != nil else { return }
+        let snapshot = statusSnapshot()
+        refreshStatusClock()
+        statusItem?.menu = statusMenu(
+            rows: snapshot.rows,
+            processing: snapshot.processing,
+            done: snapshot.done
+        )
+    }
+
+    /// The menu-bar button alone: icon, the first-token clock and the tooltip. Cheap
+    /// enough to call once a second while a turn is running (the menu is not rebuilt).
+    private func refreshStatusClock() {
+        guard let button = statusItem?.button else { return }
+        let snapshot = statusSnapshot()
+        button.image = statusImage(processing: snapshot.processing, done: snapshot.done)
+
+        // The active tab's clock: `⏳3s` while it is still waiting for its first token,
+        // `⚡1.2s` once measured, nothing when idle.
+        let label = activeRpcTab.map(Self.firstTokenLabel(for:)) ?? ""
+        button.title = label.isEmpty ? "" : " \(label)"
+        button.imagePosition = label.isEmpty ? .imageOnly : .imageLeading
+        button.toolTip = statusTooltip(processing: snapshot.processing, done: snapshot.done)
     }
 
     /// Menu-bar icon: a bold Greek pi. Idle is a template image so it follows
@@ -8203,9 +8230,20 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     }
 
     private func statusTooltip(processing: Int, done: Int) -> String {
-        if processing > 0 { return "pi-overlay-native — \(processing) processing" }
-        if done > 0 { return "pi-overlay-native — \(done) completed" }
-        return "pi-overlay-native"
+        var text = "pi-overlay-native"
+        if processing > 0 { text += " — \(processing) processing" }
+        else if done > 0 { text += " — \(done) completed" }
+
+        if let tab = activeRpcTab {
+            if let seconds = tab.timeToFirstToken {
+                text += String(format: "\n%@: first token %.1fs", tab.displayName, seconds)
+            } else if tab.status == .processing, let sent = tab.promptSentAt {
+                text += String(
+                    format: "\n%@: waiting %.0fs", tab.displayName, Date().timeIntervalSince(sent)
+                )
+            }
+        }
+        return text
     }
 
     private func statusMenu(
@@ -8357,6 +8395,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             string: "  \(status)",
             attributes: [.foregroundColor: NSColor.secondaryLabelColor]
         ))
+        let clock = Self.firstTokenLabel(for: tab)
+        if !clock.isEmpty {
+            title.append(NSAttributedString(
+                string: "  \(clock)",
+                attributes: [.foregroundColor: NSColor.systemOrange]
+            ))
+        }
         return title
     }
 
@@ -9501,6 +9546,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         tab.lastError = nil
         tab.activeTool = nil
         tab.turnSegments = []
+        tab.promptSentAt = nil
+        tab.firstTokenAt = nil
+        tab.timeToFirstToken = nil
         tab.latestAnswerText = ""
         tab.responseText = ""
         tab.responseExpanded = false
@@ -9817,6 +9865,12 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             tab.streamingThinking = ""
             tab.turnSegments = []
             tab.lastError = nil
+            tab.firstTokenAt = nil
+            tab.timeToFirstToken = nil
+            // A turn can also start without this overlay sending the prompt (a queued
+            // follow-up, a resumed run), so the clock starts here too.
+            if tab.promptSentAt == nil { tab.promptSentAt = Date() }
+            startActivityTicker()
             tab.responseStartedAt = nil
             tab.tokensPerSecond = nil
             tab.streamedChars = 0
@@ -9951,6 +10005,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                           let delta = update["delta"] as? String {
                     tab.streamingThinking += delta
                     appendThinking(delta, tab: tab)
+                    noteFirstToken(tab: tab, isActive: isActive)
                     noteStreamDelta(delta, tab: tab, isActive: isActive)
                     if isActive && tab.showThinking {
                         ensureThinkingPanelOpen(tab)
@@ -9967,6 +10022,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 } else if updateType == "text_delta",
                           let delta = update["delta"] as? String {
                     tab.streamingText += delta
+                    noteFirstToken(tab: tab, isActive: isActive)
                     noteStreamDelta(delta, tab: tab, isActive: isActive)
                     if isActive && tab.showThinking {
                         scheduleLiveResponseRender()
@@ -10903,6 +10959,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             }
 
             tab.status = .processing
+            tab.promptSentAt = Date()
+            tab.firstTokenAt = nil
+            tab.timeToFirstToken = nil
+            startActivityTicker()
             tab.rawText = ""
             tab.tape = []
             clearAttachments()
@@ -11236,6 +11296,31 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// final chunk, so during a turn this is the only number that can move.
     private static let charsPerToken = 4.0
 
+    /// Records the first token of a turn once. Measured from the moment the prompt
+    /// was written to pi, so it includes queueing and the provider's prefill — which
+    /// is what "how long until it answered" means from the outside.
+    private func noteFirstToken(tab: RpcTab, isActive: Bool) {
+        guard tab.firstTokenAt == nil, let sent = tab.promptSentAt else { return }
+        let now = Date()
+        tab.firstTokenAt = now
+        tab.timeToFirstToken = now.timeIntervalSince(sent)
+        debugLog(
+            "rpc first token tab=\(tabTitle(tab)) ttft="
+                + String(format: "%.2fs", tab.timeToFirstToken ?? 0)
+        )
+        refreshStatusClock()
+        if isActive { updateSendButton() }
+    }
+
+    /// `⚡1.2s` once measured, `⏳3s` while still waiting, empty when idle.
+    static func firstTokenLabel(for tab: RpcTab) -> String {
+        if let seconds = tab.timeToFirstToken {
+            return String(format: "⚡%.1fs", seconds)
+        }
+        guard tab.status == .processing, let sent = tab.promptSentAt else { return "" }
+        return String(format: "⏳%.0fs", Date().timeIntervalSince(sent))
+    }
+
     private func noteStreamDelta(_ delta: String, tab: RpcTab, isActive: Bool) {
         guard tab.responseStartedAt != nil else { return }
         tab.streamedChars += delta.count
@@ -11383,23 +11468,29 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// timer for the whole controller; it stops itself when nothing is running.
     private var toolTicker: Timer?
 
-    private func startToolTicker() {
+    private func startToolTicker() { startActivityTicker() }
+
+    /// One second-granularity timer for everything that changes without an event: a
+    /// tool's elapsed time in the pill and the menu bar's first-token clock. It stops
+    /// itself when nothing is running.
+    private func startActivityTicker() {
         guard toolTicker == nil else { return }
         toolTicker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
-            let running = self.rpcTabs.contains { $0.activeTool != nil }
-                || self.profileRuntime.values.contains { runtime in
-                    runtime.tabs.contains { $0.activeTool != nil }
-                }
-            if !running {
+            let tabs = self.rpcTabs
+                + self.profileRuntime.values.flatMap { $0.tabs }
+            let busy = tabs.contains { $0.activeTool != nil || $0.status == .processing }
+            if !busy {
                 self.toolTicker?.invalidate()
                 self.toolTicker = nil
+                self.refreshStatusClock()
                 return
             }
-            guard self.activeRpcTab?.activeTool != nil else { return }
+            self.refreshStatusClock()
             // Only the pill: re-rendering the panel every second would reset its
             // scroll position and any selection the user is making.
-            if self.statusLabel.stringValue.hasPrefix("RUNNING ") {
+            if self.activeRpcTab?.activeTool != nil,
+               self.statusLabel.stringValue.hasPrefix("RUNNING ") {
                 self.showIdleStatus()
             }
         }

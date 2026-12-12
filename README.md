@@ -82,6 +82,13 @@ move it.
   provider since launch appears after that, not before. The button spins while
   the restart runs, and is refused while a turn or a compaction is in flight.
 - `pi 42165` is the live RPC child PID for the active tab.
+- The menu-bar icon carries a **first-response clock** for the active tab: `⏳3s`
+  counts up from the moment the prompt was handed to pi until the first thinking or
+  text token arrives, then freezes as `⚡1.2s` for the rest of the turn. It includes
+  queueing and provider prefill, which is what "how long until it answered" means
+  from the outside; a local llama.cpp model shows seconds here where a cloud model
+  shows tenths. The tooltip names the tab, and every tab row in the menu shows its own
+  clock, so parallel tabs can be compared.
 - The **Sessions** row is a dropdown listing the saved conversations for the
   active tab's directory, newest first. Entries show the session name (or the
   first user message when the session has none) plus a timestamp; the current
@@ -157,7 +164,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **✉ badge** | Unread chat messages received while a profile's stream is running; the menu-bar profile list and the profile button tooltip show the count and the newest line |
 | **Copy Newest Chat Message** | Profile menu, when messages are waiting: put the newest one on the clipboard. Nothing is inserted into the prompt box by itself |
 | **Clear Chat Messages (n)** | Profile menu: drop the queued chat messages for the active profile |
-| **Menu-bar icon** | Pending/completed status across profiles; **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
+| **Menu-bar icon** | Pending/completed status across profiles plus a first-response clock: `π ⏳3s` while the active tab waits for its first token, `π ⚡1.2s` once measured (tooltip names the tab and the time; each tab row in the menu shows its own). **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
 | **Tab strip** | Switch between independent RPC sessions; **＋** opens a new tab |
 | **Cmd + V** | Paste at the caret (leading/trailing newlines are trimmed) |
 | **Cmd + C / X / A** | Copy, cut, select all in the pending line |
