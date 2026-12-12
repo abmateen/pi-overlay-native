@@ -3361,6 +3361,80 @@ struct ToolActivity {
     }
 }
 
+/// One step of a turn, in the order pi produced it: reasoning that streamed, or a
+/// tool call with its output.
+///
+/// The TUI shows this as an interleaved transcript. The overlay used to keep only the
+/// latest reasoning string and the *currently running* tool, so a turn with two model
+/// calls lost the first one's reasoning and every tool's output.
+enum TurnSegment {
+    case thinking(String)
+    case tool(TurnTool)
+}
+
+struct TurnTool {
+    let callID: String
+    let name: String
+    /// One-line view of the arguments (command, path, pattern).
+    let summary: String
+    var output: String
+    var isError: Bool
+    /// `nil` while the call is still running.
+    var duration: TimeInterval?
+    let startedAt: Date
+
+    /// The call block the panel shows: `$ command`, then the tail of the output with
+    /// a count of what was cut, like the TUI's collapsed tool cards.
+    func rendered(maxLines: Int = 12, maxChars: Int = 1400) -> String {
+        var header = "**⚙ \(name)"
+        if let duration {
+            header += String(format: " · %.1fs", duration)
+        } else {
+            header += " · running"
+        }
+        if isError { header += " · failed" }
+        header += "**"
+
+        var body: [String] = []
+        if !summary.isEmpty { body.append("$ " + summary) }
+        var lines = output
+            .replacingOccurrences(of: "```", with: "'''")
+            .split(whereSeparator: { $0.isNewline })
+            .map(String.init)
+        var dropped = 0
+        if lines.count > maxLines {
+            dropped = lines.count - maxLines
+            lines = Array(lines.suffix(maxLines))
+        }
+        var text = lines.joined(separator: "\n")
+        if text.count > maxChars {
+            let cut = text.index(text.endIndex, offsetBy: -maxChars)
+            dropped += 1
+            text = String(text[cut...])
+        }
+        if dropped > 0 {
+            body.append("… (\(dropped) earlier line\(dropped == 1 ? "" : "s"))")
+        }
+        if !text.isEmpty {
+            body.append(text)
+        } else if duration != nil, !isError {
+            body.append("_no output_")
+        }
+        return header + "\n\n```console\n" + body.joined(separator: "\n") + "\n```"
+    }
+
+    /// Plain text of a tool result payload (`result.content` / `partialResult.content`).
+    static func text(from payload: Any?) -> String {
+        guard let object = payload as? [String: Any] else { return "" }
+        if let text = object["content"] as? String { return text }
+        guard let blocks = object["content"] as? [[String: Any]] else { return "" }
+        return blocks.compactMap { block -> String? in
+            guard block["type"] as? String == "text" else { return nil }
+            return block["text"] as? String
+        }.joined(separator: "\n")
+    }
+}
+
 /// One saved pi conversation on disk.
 struct PiSessionInfo {
     let path: String
@@ -5149,6 +5223,10 @@ final class RpcTab {
     var streamingText = ""
     /// The tool running right now, if any. Cleared by its `tool_execution_end`.
     var activeTool: ToolActivity?
+    /// The turn's transcript: reasoning and tool calls in the order they happened.
+    /// Retained after the turn ends (the finished turn keeps its thinking) and reset
+    /// when the next prompt starts or the pi child is replaced.
+    var turnSegments: [TurnSegment] = []
 
     /// Thinking/reasoning for the current turn and the live stream.
     var thinkingText = ""
@@ -9422,6 +9500,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         tab.streamingThinking = ""
         tab.lastError = nil
         tab.activeTool = nil
+        tab.turnSegments = []
         tab.latestAnswerText = ""
         tab.responseText = ""
         tab.responseExpanded = false
@@ -9736,6 +9815,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             tab.streamingText = ""
             tab.thinkingText = ""
             tab.streamingThinking = ""
+            tab.turnSegments = []
             tab.lastError = nil
             tab.responseStartedAt = nil
             tab.tokensPerSecond = nil
@@ -9775,7 +9855,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             notifyTurnFinished(profile: profileName(for: tab), tab: tab)
             debugLog(
                 "rpc final tab=\(tabTitle(tab)) chars=\(finalText.count) "
-                    + "thinking=\(tab.thinkingText.count) show=\(tab.showThinking)"
+                    + "thinking=\(tab.thinkingText.count) show=\(tab.showThinking) "
+                    + "segments=\(tab.turnSegments.count)"
             )
 
         case "tool_execution_start":
@@ -9787,6 +9868,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 summary: ToolActivity.describe(name: name, args: args),
                 startedAt: Date()
             )
+            tab.turnSegments.append(.tool(TurnTool(
+                callID: tab.activeTool?.callID ?? "",
+                name: name,
+                summary: tab.activeTool?.summary ?? "",
+                output: "",
+                isError: false,
+                duration: nil,
+                startedAt: Date()
+            )))
             debugLog("rpc tool start tab=\(tabTitle(tab)) name=\(name) args=\(tab.activeTool?.summary ?? "")")
             startToolTicker()
             if isActive {
@@ -9795,10 +9885,30 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 if responseExpanded { scheduleLiveResponseRender() }
             }
 
+        case "tool_execution_update":
+            // Streaming output: keep the tail in the transcript so a long command's
+            // log is visible while it runs.
+            if let callID = record["toolCallId"] as? String {
+                updateTool(
+                    callID: callID,
+                    output: TurnTool.text(from: record["partialResult"]),
+                    tab: tab,
+                    isActive: isActive
+                )
+            }
+
         case "tool_execution_end":
             let callID = record["toolCallId"] as? String ?? ""
             if tab.activeTool == nil || callID.isEmpty || tab.activeTool?.callID == callID {
                 let seconds = tab.activeTool.map { Int(Date().timeIntervalSince($0.startedAt)) } ?? 0
+                finishTool(
+                    callID: callID,
+                    output: TurnTool.text(from: record["result"]),
+                    isError: record["isError"] as? Bool == true,
+                    duration: tab.activeTool.map { Date().timeIntervalSince($0.startedAt) },
+                    tab: tab,
+                    isActive: isActive
+                )
                 debugLog(
                     "rpc tool end tab=\(tabTitle(tab)) name=\(tab.activeTool?.name ?? "-") "
                         + "seconds=\(seconds) error=\(record["isError"] as? Bool == true)"
@@ -9840,6 +9950,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 } else if updateType == "thinking_delta",
                           let delta = update["delta"] as? String {
                     tab.streamingThinking += delta
+                    appendThinking(delta, tab: tab)
                     noteStreamDelta(delta, tab: tab, isActive: isActive)
                     if isActive && tab.showThinking {
                         ensureThinkingPanelOpen(tab)
@@ -9848,6 +9959,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 } else if updateType == "thinking_end",
                           let content = update["content"] as? String {
                     tab.streamingThinking = content
+                    setThinking(content, tab: tab)
                     if isActive && tab.showThinking {
                         ensureThinkingPanelOpen(tab)
                         scheduleLiveResponseRender()
@@ -9902,8 +10014,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                     let thinking = RpcSession.messageThinking(from: message)
                     if !thinking.isEmpty {
                         tab.thinkingText = thinking
+                        setThinking(thinking, tab: tab)
                     } else if !tab.streamingThinking.isEmpty {
                         tab.thinkingText = tab.streamingThinking
+                        setThinking(tab.streamingThinking, tab: tab)
                     }
                     tab.streamingThinking = tab.thinkingText
                     if !tab.thinkingText.isEmpty {
@@ -10137,6 +10251,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                         tab.latestAnswerText = ""
                         tab.thinkingText = ""
                         tab.streamingThinking = ""
+                        tab.turnSegments = []
                         tab.lastError = nil
                         tab.pendingSessionName = nil
                         tab.reloadPending = false
@@ -10194,6 +10309,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                         tab.latestAnswerText = ""
                         tab.thinkingText = ""
                         tab.streamingThinking = ""
+                        tab.turnSegments = []
                         tab.lastError = nil
                         tab.responseText = ""
                         tab.responseExpanded = false
@@ -11318,13 +11434,93 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             ? (tab.streamingText.isEmpty ? tab.responseText : tab.streamingText)
             : tab.responseText
 
+        // The transcript keeps every reasoning block and tool call of the turn in
+        // order, like the TUI; the plain thinking string is the fallback for history.
+        let transcript = Self.transcriptText(tab.turnSegments)
+        let body = transcript.isEmpty ? thinking : transcript
         return Self.responseDisplayText(
-            thinking: thinking,
+            thinking: body,
             answer: answer,
             processing: processing,
             showThinking: tab.showThinking,
-            toolLine: processing ? tab.activeTool.map(Self.toolLine(for:)) : nil
+            toolLine: processing && tab.turnSegments.isEmpty
+                ? tab.activeTool.map(Self.toolLine(for:))
+                : nil
         )
+    }
+
+    /// Appends streamed reasoning to the transcript: into the open thinking segment,
+    /// or a new one after a tool call.
+    private func appendThinking(_ delta: String, tab: RpcTab) {
+        guard !delta.isEmpty else { return }
+        if case .thinking(let text)? = tab.turnSegments.last {
+            tab.turnSegments[tab.turnSegments.count - 1] = .thinking(text + delta)
+        } else {
+            tab.turnSegments.append(.thinking(delta))
+        }
+    }
+
+    /// Replaces the open thinking segment with the final text of one assistant
+    /// message (a turn can have several, one per model call).
+    private func setThinking(_ text: String, tab: RpcTab) {
+        if case .thinking? = tab.turnSegments.last {
+            tab.turnSegments[tab.turnSegments.count - 1] = .thinking(text)
+        } else if !text.isEmpty {
+            tab.turnSegments.append(.thinking(text))
+        }
+    }
+
+    private func updateTool(callID: String, output: String, tab: RpcTab, isActive: Bool) {
+        guard !callID.isEmpty,
+              let index = tab.turnSegments.lastIndex(where: {
+                  if case .tool(let tool) = $0 { return tool.callID == callID }
+                  return false
+              }),
+              case .tool(var tool) = tab.turnSegments[index] else { return }
+        tool.output = output
+        tab.turnSegments[index] = .tool(tool)
+        if isActive, tab.showThinking {
+            scheduleLiveResponseRender()
+        }
+    }
+
+    private func finishTool(
+        callID: String,
+        output: String,
+        isError: Bool,
+        duration: TimeInterval?,
+        tab: RpcTab,
+        isActive: Bool
+    ) {
+        let match: (TurnSegment) -> Bool = { segment in
+            guard case .tool(let tool) = segment else { return false }
+            return callID.isEmpty || tool.callID == callID
+        }
+        guard let index = tab.turnSegments.lastIndex(where: match),
+              case .tool(var tool) = tab.turnSegments[index] else { return }
+        if !output.isEmpty { tool.output = output }
+        tool.isError = isError
+        tool.duration = duration
+        tab.turnSegments[index] = .tool(tool)
+        if isActive, tab.showThinking {
+            scheduleLiveResponseRender()
+        }
+    }
+
+    /// The transcript as panel markdown: reasoning paragraphs and tool blocks in the
+    /// order they happened.
+    static func transcriptText(_ segments: [TurnSegment]) -> String {
+        var blocks: [String] = []
+        for segment in segments {
+            switch segment {
+            case .thinking(let text):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { blocks.append(trimmed) }
+            case .tool(let tool):
+                blocks.append(tool.rendered())
+            }
+        }
+        return blocks.joined(separator: "\n\n")
     }
 
     /// `⚙ bash · ls -la /tmp` for the panel. The elapsed time is deliberately not
@@ -11364,7 +11560,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             sections.append("### Response\n\n" + answer)
         } else if processing {
             let waiting: String
-            if toolLine != nil {
+            if toolLine != nil || thinking.contains(" · running**") {
                 waiting = "_Waiting for the tool…_"
             } else if thinking.isEmpty {
                 waiting = "_Waiting for the model…_"
@@ -13141,12 +13337,34 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_TOOL"] == "1" {
             // A tool call in flight: the response row caption and the thinking
             // panel's tool line are the only places it shows up.
+            tab.turnSegments = [
+                .thinking("Proxy died at 13:13:52 and restarted at 13:22:10 — an exact match. Checking the journal in that window:"),
+                .tool(TurnTool(
+                    callID: "preview-1",
+                    name: "bash",
+                    summary: "ssh -o BatchMode=yes p1965-stg-master 'sudo -n journalctl --since \"2026-12-12 13:13:30\" …'",
+                    output: "Dec 12 13:21:35 master-1-1 sshd[1084297]: Accepted publickey for francis from 10.4.0.28 port 46484\nDec 12 13:21:35 master-1-1 systemd[1]: Created slice User Slice of UID 1029.",
+                    isError: false,
+                    duration: 2.2,
+                    startedAt: Date().addingTimeInterval(-30)
+                )),
+                .thinking("The journal window didn't show the SIGTERM. Search for the stop/kill commands next."),
+            ]
             tab.activeTool = ToolActivity(
                 callID: "preview",
                 name: "bash",
                 summary: "ssh -o ConnectTimeout=90 p1965-stg-gw 'bash -s'",
                 startedAt: Date().addingTimeInterval(-12)
             )
+            tab.turnSegments.append(.tool(TurnTool(
+                callID: "preview",
+                name: "bash",
+                summary: tab.activeTool?.summary ?? "",
+                output: "",
+                isError: false,
+                duration: nil,
+                startedAt: Date().addingTimeInterval(-12)
+            )))
             tab.status = .processing
             tab.showThinking = true
             keyTape.agentStatus = .processing
