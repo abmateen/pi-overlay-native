@@ -8265,12 +8265,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         else if done > 0 { text += " — \(done) completed" }
 
         if let tab = activeRpcTab {
-            let seconds = tab.showThinking
-                ? (tab.timeToFirstThinking ?? tab.timeToFirstText)
-                : tab.timeToFirstText
-            if let seconds {
-                let what = tab.showThinking ? "first thought" : "first answer token"
-                text += String(format: "\n%@: %@ %.1fs", tab.displayName, what, seconds)
+            let detail = Self.firstTokenDetail(for: tab)
+            if !detail.isEmpty {
+                text += "\n\(tab.displayName): \(detail)"
             } else if tab.status == .processing, let sent = tab.promptSentAt {
                 text += String(
                     format: "\n%@: waiting %.0fs", tab.displayName, Date().timeIntervalSince(sent)
@@ -11376,19 +11373,31 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
     }
 
-    /// `⚡1.2s` for the first output the current view would show, `⏳3s` while that is
-    /// still on its way, empty when idle. The thinking panel decides which token
-    /// counts: with it open the reasoning is the first thing on screen, with it closed
-    /// only the answer is.
+    /// `⏳3s` while the first output is still on its way, then the measurement with a
+    /// glyph that says *which* one it is: `🧠1.2s` for the first reasoning token (shown
+    /// while the 💡 thinking panel is open) and `⚡3.6s` for the first answer token
+    /// (shown with it closed). Empty when idle.
     static func firstTokenLabel(for tab: RpcTab) -> String {
-        let measured = tab.showThinking
-            ? (tab.timeToFirstThinking ?? tab.timeToFirstText)
-            : tab.timeToFirstText
-        if let seconds = measured {
+        if tab.showThinking, let seconds = tab.timeToFirstThinking {
+            return String(format: "🧠%.1fs", seconds)
+        }
+        if let seconds = tab.timeToFirstText {
             return String(format: "⚡%.1fs", seconds)
         }
         guard tab.status == .processing, let sent = tab.promptSentAt else { return "" }
         return String(format: "⏳%.0fs", Date().timeIntervalSince(sent))
+    }
+
+    /// Both measurements, for tooltips: `first thought 1.2s · first answer token 3.6s`.
+    static func firstTokenDetail(for tab: RpcTab) -> String {
+        var parts: [String] = []
+        if let thought = tab.timeToFirstThinking {
+            parts.append(String(format: "first thought %.1fs", thought))
+        }
+        if let answer = tab.timeToFirstText {
+            parts.append(String(format: "first answer token %.1fs", answer))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func noteStreamDelta(_ delta: String, tab: RpcTab, isActive: Bool) {
@@ -11469,12 +11478,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             tip += " · last compaction \(compactedFrom) → \(compactedTo) tokens"
         }
         if let tab {
-            let seconds = tab.showThinking
-                ? (tab.timeToFirstThinking ?? tab.timeToFirstText)
-                : tab.timeToFirstText
-            if let seconds {
-                let what = tab.showThinking ? "first thought" : "first answer token"
-                tip += String(format: " · %@ %.1fs after the prompt", what, seconds)
+            let detail = Self.firstTokenDetail(for: tab)
+            if !detail.isEmpty {
+                let shown = tab.showThinking ? "🧠" : "⚡"
+                tip += " · \(shown) shows the \(tab.showThinking ? "thought" : "answer token")"
+                    + " · \(detail) after the prompt"
             } else if waiting, let sent = tab.promptSentAt {
                 tip += String(
                     format: " · waiting %.0fs for the %@",
