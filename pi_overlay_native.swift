@@ -8415,18 +8415,18 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         )
     }
 
-    /// The menu-bar button alone: icon, the first-token clock and the tooltip. Cheap
-    /// enough to call once a second while a turn is running (the menu is not rebuilt).
+    /// The menu-bar button alone: the icon and its tooltip. Cheap enough to call once a
+    /// second while a turn is running (the menu is not rebuilt).
+    ///
+    /// No text in the bar: the first-token time belongs in the window footer, and a
+    /// ticking number beside the π reads as clutter up there. The tooltip and the
+    /// per-tab rows in the menu still report it.
     private func refreshStatusClock() {
         guard let button = statusItem?.button else { return }
         let snapshot = statusSnapshot()
         button.image = statusImage(processing: snapshot.processing, done: snapshot.done)
-
-        // The active tab's clock: `⏳3s` while it is still waiting for its first token,
-        // `⚡1.2s` once measured, nothing when idle.
-        let label = activeRpcTab.map(Self.firstTokenLabel(for:)) ?? ""
-        button.title = label.isEmpty ? "" : " \(label)"
-        button.imagePosition = label.isEmpty ? .imageOnly : .imageLeading
+        button.title = ""
+        button.imagePosition = .imageOnly
         button.toolTip = statusTooltip(processing: snapshot.processing, done: snapshot.done)
     }
 
