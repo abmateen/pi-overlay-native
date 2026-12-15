@@ -8800,6 +8800,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         if mode == .selfHost {
             menu.addItem(.separator())
+            let test = NSMenuItem(
+                title: "Send Test Notification",
+                action: #selector(statusTestNotification),
+                keyEquivalent: ""
+            )
+            test.target = self
+            test.toolTip = "Post one notification now to check that banners arrive"
+            menu.addItem(test)
+
             let restart = NSMenuItem(
                 title: "Restart Overlay",
                 action: #selector(statusRestartOverlay),
@@ -13196,22 +13205,99 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             return
         }
 
+        // `open -a` takes an application *name*; a path goes positionally. The old form
+        // only proved that /usr/bin/open ran, so a helper that never launched was still
+        // logged as a posted notification.
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         process.arguments = [
-            "-n", "-a", helper.path, "--args",
+            "-n", helper.path, "--args",
             "--post",
             "--title", title,
             "--body", body,
             "--profile", profile,
             "--tab", tab?.id.uuidString ?? "",
         ]
+        var launchFailure: String?
         do {
             try process.run()
-            debugLog("notification posted title='\(title)' body='\(body)' tab=\(tab?.id.uuidString ?? "nil")")
+            process.waitUntilExit()
+            if process.terminationStatus != 0 {
+                launchFailure = "open exited \(process.terminationStatus) for \(helper.path)"
+            }
         } catch {
-            debugLog("notification helper failed: \(error)")
+            launchFailure = error.localizedDescription
         }
+        if let launchFailure {
+            debugLog("notification helper could not be launched: \(launchFailure)")
+            noteNotificationTrouble(launchFailure)
+            return
+        }
+        debugLog(
+            "notification requested title='\(title)' body='\(body)' "
+                + "tab=\(tab?.id.uuidString ?? "nil")"
+        )
+
+        // The helper writes what the system told it (`authorized=…`, then `posted` or
+        // `failed`); read it back so a silently dropped banner is visible here instead of
+        // looking like a notification that was posted.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.checkNotifierStatus()
+        }
+    }
+
+    /// Has the user been told once, this run, that notifications are not arriving?
+    private var warnedAboutNotifications = false
+
+    /// Reads the helper's last status line and reports anything other than a clean post.
+    private func checkNotifierStatus() {
+        guard let text = try? String(
+            contentsOfFile: "/tmp/pi_overlay_notifier.status",
+            encoding: .utf8
+        ), let last = text.split(separator: "\n").last.map(String.init) else { return }
+        let fields = last.split(separator: " ").map(String.init)
+        let event = fields.first { $0.hasPrefix("event=") }?
+            .dropFirst("event=".count) ?? ""
+        let authorized = fields.first { $0.hasPrefix("authorized=") }?
+            .dropFirst("authorized=".count) ?? ""
+        switch event {
+        case "posted":
+            debugLog("notifier status=posted")
+        case "status":
+            debugLog("notifier status=authorized \(authorized)")
+        default:
+            debugLog("notifier status=event=\(event) authorized=\(authorized)")
+            noteNotificationTrouble("notification not delivered (event=\(event))")
+        }
+    }
+
+    /// Says it once: the banner is missing, and where to fix it.
+    private func noteNotificationTrouble(_ reason: String) {
+        guard !warnedAboutNotifications else { return }
+        warnedAboutNotifications = true
+        let status = (try? String(
+            contentsOfFile: "/tmp/pi_overlay_notifier.status",
+            encoding: .utf8
+        )) ?? ""
+        if status.contains("authorized=2") {
+            debugLog("notifications are allowed but none appeared: \(reason)")
+            flashStatus("NOTIFICATION NOT SHOWN", tone: .warn)
+        } else {
+            debugLog("notifications are not allowed: \(reason)")
+            flashStatus("ALLOW NOTIFICATIONS FOR PI-OVERLAY", tone: .warn)
+        }
+    }
+
+    /// Menu-bar action: post one notification regardless of window state, so delivery can
+    /// be checked without waiting for a turn to finish.
+    @objc private func statusTestNotification() {
+        flashStatus("TEST NOTIFICATION SENT", tone: .ok)
+        postNotification(
+            title: activeRpcTab?.displayName ?? "pi-overlay-native",
+            body: "Test notification from pi-overlay",
+            profile: activeProfileName,
+            tab: activeRpcTab
+        )
     }
 
     /// Brings the overlay back on the tab that finished.

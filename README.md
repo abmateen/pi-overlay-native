@@ -162,7 +162,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **Copy Newest Chat Message** | Profile menu, when messages are waiting: put the newest one on the clipboard. Nothing is inserted into the prompt box by itself |
 | **Clear Chat Messages (n)** | Profile menu: drop the queued chat messages for the active profile |
 | **Footer clock** | `⏳3s` while the active tab waits for its first visible output, then `🧠1.2s` (first reasoning token, shown with 💡 on) or `⚡3.6s` (first answer token, shown with 💡 off), left of the tok/s number |
-| **Menu-bar icon** | Pending/completed status across profiles (icon only; the timing stays in the footer, though the tooltip and tab rows report it). **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
+| **Menu-bar icon** | Pending/completed status across profiles (icon only; the timing stays in the footer, though the tooltip and tab rows report it). **Send Test Notification** (check that banners arrive), **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
 | **Tab strip** | Switch between independent RPC sessions; **＋** opens a new tab |
 | **Cmd + V** | Paste at the caret (leading/trailing newlines are trimmed) |
 | **Cmd + C / X / A** | Copy, cut, select all in the pending line |
@@ -1086,6 +1086,26 @@ Because RPC is headless, the overlay is the pi UI:
   allowed resources load.
 - The overlay does not expose every pi CLI flag yet (`--model`, `--approve`,
   etc.). Set defaults in pi's configuration or the login environment.
+
+### Notifications
+
+A finished turn posts `Update is available under the tab` when the window is hidden;
+clicking it brings the overlay back on that tab. Posting goes through
+`PiOverlayNotifier.app`, because macOS refuses `UserNotifications` for a process that
+was not launched as an app bundle (the extension starts the overlay).
+
+Delivery is easy to get wrong silently, so the helper reports what the system said to
+`/tmp/pi_overlay_notifier.status` (`event=post authorized=2 alert=2 sound=2`, then
+`event=posted`), and the overlay reads it back two seconds later: a clean post logs
+`notifier status=posted`, anything else logs the raw line and flashes
+`NOTIFICATION NOT SHOWN` (allowed but dropped — Focus, per-app banner style) or
+`ALLOW NOTIFICATIONS FOR PI-OVERLAY` (never granted). `open`'s exit status is checked
+too, so a helper that never launched is no longer logged as a posted notification.
+
+**Send Test Notification** in the menu-bar menu posts one immediately, which is the
+quickest way to tell a delivery problem from a "the turn finished while I was looking
+at the window" non-event. `open -n ~/Applications/PiOverlayNotifier.app --args --status`
+prints the same state without posting.
 
 ## Self TUI mode (optional)
 

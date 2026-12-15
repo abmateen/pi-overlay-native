@@ -25,6 +25,9 @@ import UserNotifications
 
 let clickNotification = NSNotification.Name("com.abmateen.pi-overlay.notification-click")
 let logPath = "/tmp/pi_overlay_notifier.log"
+/// Machine-readable state of the last run, so the overlay can tell "posted" from
+/// "silently dropped because this app was never allowed".
+let statusPath = "/tmp/pi_overlay_notifier.status"
 
 func nlog(_ message: String) {
     let line = "[\(Date())] \(message)\n"
@@ -47,6 +50,25 @@ func argument(_ flag: String) -> String? {
     return arguments[index + 1]
 }
 
+func writeStatus(_ event: String, settings: UNNotificationSettings? = nil, error: String? = nil) {
+    var parts = ["event=\(event)"]
+    if let settings {
+        parts.append("authorized=\(settings.authorizationStatus.rawValue)")
+        parts.append("alert=\(settings.alertSetting.rawValue)")
+        parts.append("sound=\(settings.soundSetting.rawValue)")
+    }
+    if let error { parts.append("error=\(error.replacingOccurrences(of: "\n", with: " "))") }
+    let line = "[\(Date())] " + parts.joined(separator: " ") + "\n"
+    // Keep it to the last few runs; the overlay only reads the last line.
+    if let handle = FileHandle(forWritingAtPath: statusPath) {
+        handle.seekToEndOfFile()
+        handle.write(Data(line.utf8))
+        try? handle.close()
+    } else {
+        try? line.write(toFile: statusPath, atomically: true, encoding: .utf8)
+    }
+}
+
 func deliverClick(profile: String, tab: String) {
     DistributedNotificationCenter.default().postNotificationName(
         clickNotification,
@@ -67,6 +89,21 @@ final class NotifierApp: NSObject, NSApplicationDelegate, UNUserNotificationCent
             exit(0)
         }
 
+        // `--status` reports the permission state without posting anything. Run as the
+        // bundle (`open -a … --args --status`) or the system cannot answer for it.
+        if arguments.contains("--status") {
+            center.getNotificationSettings { settings in
+                writeStatus("status", settings: settings)
+                nlog(
+                    "status authorized=\(settings.authorizationStatus.rawValue) "
+                        + "alert=\(settings.alertSetting.rawValue) "
+                        + "sound=\(settings.soundSetting.rawValue)"
+                )
+                exit(0)
+            }
+            return
+        }
+
         // Launched by a notification click: the response is delivered right
         // after launch, so wait for it instead of posting something new.
         guard arguments.contains("--post") else {
@@ -79,9 +116,13 @@ final class NotifierApp: NSObject, NSApplicationDelegate, UNUserNotificationCent
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) { exit(0) }
 
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+            center.getNotificationSettings { settings in
+                writeStatus("post", settings: settings, error: error.map { String(describing: $0) })
+            }
             guard granted else {
                 nlog("authorization denied: \(String(describing: error))")
-                exit(0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { exit(0) }
+                return
             }
 
             let content = UNMutableNotificationContent()
@@ -101,8 +142,10 @@ final class NotifierApp: NSObject, NSApplicationDelegate, UNUserNotificationCent
             center.add(request) { error in
                 if let error {
                     nlog("post failed: \(error)")
+                    writeStatus("failed", error: String(describing: error))
                 } else {
                     nlog("posted '\(content.title)' — \(content.body)")
+                    writeStatus("posted")
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { exit(0) }
             }
