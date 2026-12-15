@@ -5861,6 +5861,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// a message event (which carries only `chat_id`) still resolves to a folder
     /// after a restart.
     private let imChats = ImChatStore()
+    /// Retry bookkeeping for a subscription that died on its own (a 429 at subscribe, a
+    /// dropped bus connection). Re-selecting the profile restarts dead children, but
+    /// nothing did that while the profile simply stayed open, so the 429 that killed
+    /// `bot_added` at startup left it dead for hours.
+    private var imStreamRetries: [String: Int] = [:]
+    private var imStreamRetryScheduled: Set<String> = []
+    private static let imStreamRetryDelays: [TimeInterval] = [15, 45, 120]
     /// One thread sync at a time: each one is a handful of rate-limited API calls.
     private var syncInFlight = false
     /// Threads whose session is being created right now, so a burst of replies to a
@@ -7376,6 +7383,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         let streamer = ImEventStreamer(profileName: name, account: account)
         streamer.onEvent = { [weak self] event in
+            // A working subscription resets the backoff.
+            self?.imStreamRetries[name] = 0
             self?.handleImEvent(event, profile: name)
         }
         streamer.onExit = { [weak self] command, status in
@@ -7388,11 +7397,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             if name == self.activeProfileName {
                 self.flashStatus(status == 0 ? "IM STREAM CLOSED" : "IM STREAM EXITED", tone: .warn)
             }
+            self.scheduleImStreamRetry(profile: name, streamer: streamer)
         }
         // Store before starting: `start()` can fail, and the tooltip should be
         // able to say why instead of claiming the profile has no stream. The next
         // selection replaces this entry and retries.
         imStreamers[name] = streamer
+        imStreamRetries[name] = 0
         let started = streamer.start()
         debugLog(
             "im stream \(started ? "started" : "failed") profile=\(name) "
@@ -7405,12 +7416,55 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         updateStatusItem()
     }
 
+    /// Retries a subscription that died on its own, with backoff and a cap.
+    ///
+    /// `lark-cli event consume` exits when its subscribe call fails — a 429 on the token
+    /// endpoint is enough — and the child then stays dead until something restarts it.
+    /// Only a child that stopped while the profile is still live is retried; an explicit
+    /// stop (delete profile, quit, rename) takes the streamer out of `imStreamers`, so
+    /// this returns immediately.
+    private func scheduleImStreamRetry(profile: String, streamer: ImEventStreamer) {
+        guard imStreamers[profile] === streamer else { return }
+        let attempts = imStreamRetries[profile, default: 0]
+        guard attempts < Self.imStreamRetryDelays.count else {
+            debugLog("im stream retry give-up profile=\(profile) attempts=\(attempts)")
+            return
+        }
+        guard imStreamRetryScheduled.insert(profile).inserted else { return }
+        let delay = Self.imStreamRetryDelays[min(attempts, Self.imStreamRetryDelays.count - 1)]
+        imStreamRetries[profile] = attempts + 1
+        debugLog(
+            "im stream retry scheduled profile=\(profile) attempt=\(attempts + 1) "
+                + "delay=\(Int(delay))s"
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak streamer] in
+            guard let self else { return }
+            self.imStreamRetryScheduled.remove(profile)
+            guard let streamer, self.imStreamers[profile] === streamer else { return }
+            let before = streamer.pids
+            streamer.start()
+            if streamer.pids != before {
+                // The counter is only reset by a working stream (`onEvent`) or a fresh
+                // start, not by the launch itself: a child that dies at once would
+                // otherwise keep retrying every 15 s forever.
+                debugLog(
+                    "im stream retried profile=\(profile) pids=\(streamer.pids) "
+                        + "of \(streamer.commands.count)"
+                )
+                self.rebuildProfileMenu()
+                self.updateStatusItem()
+            }
+        }
+    }
+
     /// Stops and forgets a profile's streamer and its pending messages. Used when
     /// the profile is deleted or the app quits; switching profiles deliberately
     /// leaves the streamer running.
     private func stopImStreamer(named name: String) {
         imStreamers.removeValue(forKey: name)?.stop()
         imInbox.removeValue(forKey: name)
+        imStreamRetries.removeValue(forKey: name)
+        imStreamRetryScheduled.remove(name)
     }
 
     /// Moves a stream to the profile's new name. The child keeps the environment

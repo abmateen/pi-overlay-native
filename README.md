@@ -876,8 +876,13 @@ so a second copy would deliver every message twice. In particular:
 - Switching to another profile does **not** stop the stream; a parked profile
   keeps receiving messages, which is what makes the unread badge useful.
 - Selecting the profile again while the child is alive is a no-op.
-- Selecting it again after the child died *does* restart it, so that is the
-  retry path after a network drop or a CLI update.
+- A child that exits on its own is restarted automatically with backoff (15 s, 45 s,
+  120 s, then it gives up and says so in the log). `lark-cli event consume` exits when
+  its subscribe call fails — a 429 on the token endpoint is enough — and without this
+  the dead subscription stayed dead until the profile was re-selected: the
+  `im.chat.member.bot.added_v1` child was once dead for half a day that way. A working
+  stream (one event) resets the backoff; an explicit stop (delete profile, quit, rename)
+  is never retried. Selecting the profile again still restarts dead children too.
 - **Delete Profile…** and quitting the app stop it (stdin is closed, which
   `lark-cli` honours, with SIGTERM as the fallback). If the overlay crashes, the
   pipe closes on its own and the consumers exit the same way.
