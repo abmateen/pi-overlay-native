@@ -922,6 +922,15 @@ reachable without editing `profiles.conf` by hand.
 - The group name is sanitised into a folder name: `/`, `\` and `:` become ` - `,
   the rest is kept (`Team / Alpha` → `Team - Alpha`), and a chat without a usable
   name falls back to `chat-<last 6 of the chat id>`.
+- Not every `bot.added` event carries the chat's name — some have only `chat_id`. The
+  name is then resolved with `im chats get` before the folder and tab are made, and a
+  chat id is never used as a folder name.
+- A chat first seen through a **message** has no name yet, so it is mapped to the
+  profile's own folder. When its name becomes known (a `bot.added` event, or the repair
+  pass at stream start that reads `+chat-list`) it is **upgraded** to `<root>/<name>`:
+  the folder is created and the tab added, instead of reporting "tab exists" at the
+  root. This is what made adding the bot to *Site Reliability Engineering* look like
+  nothing happened.
 - The tab is **added, not activated**: whatever you are working on keeps focus,
   and pi for the new folder starts lazily when you select it.
 - The same chat never gets a second tab, whether its folder is already open in a
