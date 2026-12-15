@@ -1837,6 +1837,9 @@ struct ImAccount {
     /// is normal: it is learned from the chat's bot list (`app_id` → `member_id`) and
     /// cached.
     var botID: String = ""
+    /// Investigate every incoming message automatically and offer the drafted reply for
+    /// confirmation — nothing is ever posted to the channel without that confirmation.
+    var autoInvestigate: Bool = false
     /// How many threads one ⟳ press creates (`sync = 5`). Threads come newest
     /// first, so pressing again walks further back in chunks of this size instead
     /// of flooding the session list with a channel's whole history.
@@ -2076,7 +2079,8 @@ final class ProfileStore {
                     case "provider", "cli", "cli_path", "user", "user_label", "user_id",
                          "app", "app_id", "event", "event_command", "stream",
                          "watch", "watch_keys", "root", "root_path", "sync", "sync_threads",
-                         "sessions", "session_unit", "bot", "bot_id":
+                         "sessions", "session_unit", "bot", "bot_id",
+                         "investigate", "auto_investigate":
                         var account = profiles[index].im ?? ImAccount()
                         switch key {
                         case "provider":
@@ -2097,6 +2101,9 @@ final class ProfileStore {
                             account.sessionsMode = value
                         case "bot", "bot_id":
                             account.botID = value
+                        case "investigate", "auto_investigate":
+                            account.autoInvestigate = ["on", "true", "1", "yes"]
+                                .contains(value.lowercased())
                         case "user", "user_label":
                             account.userLabel = value
                         case "user_id":
@@ -2221,6 +2228,7 @@ final class ProfileStore {
                 if !im.syncLimit.isEmpty { lines.append("sync = \(im.syncLimit)") }
                 if !im.sessionsMode.isEmpty { lines.append("sessions = \(im.sessionsMode)") }
                 if !im.botID.isEmpty { lines.append("bot = \(im.botID)") }
+                if im.autoInvestigate { lines.append("investigate = on") }
                 lines.append("")
             }
             for tab in profile.tabs {
@@ -3396,6 +3404,16 @@ final class ImChatStore {
             debugLog("im-chats.json write failed: \(error.localizedDescription)")
         }
     }
+}
+
+/// A message that is being investigated automatically, remembered until its turn
+/// settles so the drafted reply can be offered for confirmation.
+struct AutoInvestigation {
+    let chatID: String
+    let messageID: String
+    let inThread: Bool
+    let chatName: String
+    let startedAt: Date
 }
 
 /// Which first token a turn is being timed against.
@@ -5302,6 +5320,10 @@ final class RpcTab {
     var streamingText = ""
     /// The tool running right now, if any. Cleared by its `tool_execution_end`.
     var activeTool: ToolActivity?
+    /// Set when this tab is investigating a channel message on its own; the reply is
+    /// offered for confirmation when the turn settles.
+    var autoInvestigation: AutoInvestigation?
+
     /// The turn's transcript: reasoning and tool calls in the order they happened.
     /// Retained after the turn ends (the finished turn keeps its thinking) and reset
     /// when the next prompt starts or the pi child is replaced.
@@ -5747,6 +5769,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     let newSessionButton: IconButton
     /// IM profiles only: pulls the channel's threads and creates their sessions.
     let syncThreadsButton: IconButton
+    /// IM profiles only: investigate incoming channel messages on their own and offer
+    /// the drafted reply for confirmation.
+    let autoInvestigateButton: IconButton
     let sessionLabel: NSTextField
     let headerDivider: NSView
     let responseButton: NSButton
@@ -6189,6 +6214,19 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         syncThreadsButton.isHidden = true
         container.addSubview(syncThreadsButton)
 
+        autoInvestigateButton = IconButton(
+            symbol: "wand.and.stars",
+            size: 14,
+            tint: Theme.textSecondary,
+            tooltip: "Auto investigate new channel messages (the reply is confirmed before sending)"
+        )
+        autoInvestigateButton.layer?.cornerRadius = Theme.fieldRadius
+        autoInvestigateButton.layer?.borderWidth = 1
+        autoInvestigateButton.layer?.borderColor = Theme.border.cgColor
+        autoInvestigateButton.baseFill = Theme.field
+        autoInvestigateButton.isHidden = true
+        container.addSubview(autoInvestigateButton)
+
         // Tab strip (RPC self mode only)
         tabBar = NSView(frame: .zero)
         tabBar.wantsLayer = true
@@ -6544,6 +6582,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         syncThreadsButton.target = self
         syncThreadsButton.action = #selector(syncChatThreads)
         syncThreadsButton.sendAction(on: [.leftMouseDown])
+
+        autoInvestigateButton.target = self
+        autoInvestigateButton.action = #selector(toggleAutoInvestigate)
+        autoInvestigateButton.sendAction(on: [.leftMouseDown])
         responseWebView.navigationDelegate = self
         responseWebView.loadHTMLString(Self.markdownHTML(), baseURL: nil)
 
@@ -6945,6 +6987,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         // The button carries the chat marker; the menu itself is split into
         // sections, so the items do not need one.
         profilePopup.title = activeProfileIsIm ? "💬 \(activeProfileName)" : activeProfileName
+        applyAutoInvestigateButton()
         var tooltip = "Profile: \(activeProfileName) — its tabs are shown to the right"
         if let im = profiles.first(where: { $0.name == activeProfileName })?.im {
             tooltip += "\n\(im.providerDisplayName) · \(im.cliPath)"
@@ -7447,6 +7490,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
 
         enqueueImMessage(text, profile: profile)
+        maybeAutoInvestigate(event: event, profile: profile, text: text)
         updateStatusItem()
     }
 
@@ -7724,6 +7768,53 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         updateStatusItem()
     }
 
+    /// The prompt sent to the chat's session when a message arrives with auto
+    /// investigation on. It asks for an investigation *and* for the one line that may
+    /// be posted, so the confirmation sheet has something short to send instead of the
+    /// whole analysis.
+    static func autoInvestigatePrompt(chat: String, message: String) -> String {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = trimmed.count <= 4000 ? trimmed : String(trimmed.prefix(4000)) + "…"
+        return """
+        A new message arrived in the Lark chat "\(chat)".
+
+        \(body)
+
+        Investigate it: work out what it means, what is wrong and what should be done.
+        Use the repository and your tools. Do not send anything to Lark — I will review
+        your reply first.
+
+        Finish with a single line starting with REPLY: containing a short, ready-to-post
+        answer for the channel (plain text, at most three sentences).
+        """
+    }
+
+    /// The line to post: the last `REPLY:` line of the answer, or the whole answer when
+    /// the model did not produce one.
+    static func channelReply(from answer: String, limit: Int = 1500) -> String {
+        var reply = ""
+        for line in answer.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let lowered = trimmed.lowercased()
+            guard lowered.hasPrefix("reply:") || lowered.hasPrefix("**reply:**") else { continue }
+            var text = trimmed
+            if lowered.hasPrefix("**reply:**") {
+                text = String(trimmed.dropFirst("**reply:**".count))
+            } else {
+                text = String(trimmed.dropFirst("reply:".count))
+            }
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.hasPrefix("**"), text.hasSuffix("**"), text.count > 4 {
+                text = String(text.dropFirst(2).dropLast(2))
+            }
+            if !text.isEmpty { reply = text }
+        }
+        if reply.isEmpty {
+            reply = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return reply.count <= limit ? reply : String(reply.prefix(limit - 1)) + "…"
+    }
+
     /// Whether the event @mentions this profile's bot, using the cached bot id (or the
     /// `bot =` override). An unknown identity simply means "not a mention" — the
     /// learner fills it in.
@@ -7822,6 +7913,210 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         )
         guard !title.isEmpty else { return nil }
         return (title, (root["message_app_link"] as? String) ?? "")
+    }
+
+    // MARK: Auto investigate (IM profiles)
+
+    /// Investigates a received message in its chat's tab when the profile has auto
+    /// investigate on. The reply is never posted here: it is offered for confirmation
+    /// when the turn settles.
+    private func maybeAutoInvestigate(event: [String: Any], profile: String, text: String) {
+        guard mode == .selfHost, !isPreviewMode else { return }
+        guard let index = profiles.firstIndex(where: { $0.name == profile }),
+              let account = profiles[index].im,
+              account.autoInvestigate else { return }
+        guard !isPreviewMode, let conversation = ImEventPayload.conversation(
+            from: event,
+            unit: account.sessionUnit,
+            mentioned: imMentionsBot(event: event, profile: profile, account: account)
+        ) else { return }
+
+        // Never investigate ourselves: our own reply comes back as an event and would
+        // loop forever. Alerts and other bots are fine — that is the point.
+        let botID = imBotID(profile: profile, account: account)
+        if !botID.isEmpty, ImEventPayload.senderID(from: event) == botID {
+            debugLog("im auto investigate skipped profile=\(profile) reason=own message")
+            return
+        }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard let folder = ensureChatFolder(
+            chatID: conversation.chatID,
+            name: conversation.chatName,
+            profile: profile
+        ) else { return }
+
+        let key = TabLocationCodec.encode(host: nil, path: folder.path)
+        let tab: RpcTab?
+        if profile == activeProfileName {
+            tab = rpcTabs.first(where: { $0.locationKey == key })
+        } else {
+            tab = profileRuntime[profile]?.tabs.first(where: { $0.locationKey == key })
+        }
+        guard let tab else {
+            debugLog("im auto investigate skipped profile=\(profile) reason=no tab")
+            return
+        }
+
+        // A tab that was never opened has no pi child yet; start one so the message can
+        // be investigated without the user having to select it first.
+        if tab.session == nil {
+            startRpcSession(in: tab, directory: folder)
+        }
+        guard let session = tab.session, session.isRunning else {
+            debugLog("im auto investigate skipped profile=\(profile) reason=no session")
+            return
+        }
+
+        let chatName = folder.lastPathComponent
+        let prompt = Self.autoInvestigatePrompt(chat: chatName, message: text)
+        guard session.prompt(prompt) else {
+            debugLog("im auto investigate failed profile=\(profile) reason=prompt write")
+            return
+        }
+        tab.status = .processing
+        tab.promptSentAt = Date()
+        tab.firstThinkingAt = nil
+        tab.firstTextAt = nil
+        tab.timeToFirstThinking = nil
+        tab.timeToFirstText = nil
+        tab.autoInvestigation = AutoInvestigation(
+            chatID: conversation.chatID,
+            messageID: conversation.messageID,
+            inThread: !conversation.threadID.isEmpty,
+            chatName: chatName,
+            startedAt: Date()
+        )
+        startActivityTicker()
+        debugLog(
+            "im auto investigate profile=\(profile) chat=\(conversation.chatID) "
+                + "message=\(conversation.messageID) chars=\(text.count) "
+                + "tab=\(tabTitle(tab))"
+        )
+        if profile == activeProfileName {
+            flashStatus("INVESTIGATING", tone: .ok)
+            rebuildTabBar()
+        }
+        updateStatusItem()
+    }
+
+    /// Offers the drafted reply for confirmation. Nothing is posted until the user
+    /// presses Send, and the text is editable first.
+    private func presentAutoInvestigateReply(_ tab: RpcTab, pending: AutoInvestigation, answer: String) {
+        let reply = Self.channelReply(from: answer)
+        debugLog(
+            "im auto investigate ready tab=\(tabTitle(tab)) chat=\(pending.chatID) "
+                + "chars=\(reply.count) reply=\(reply.prefix(160))"
+        )
+        guard !reply.isEmpty else {
+            flashStatus("INVESTIGATION EMPTY", tone: .warn)
+            return
+        }
+        guard window.isVisible else {
+            // Hidden window: leave the draft in the response panel, the user can read it
+            // there and send it from the profile menu later.
+            debugLog("im auto investigate reply kept (window hidden)")
+            return
+        }
+        if isMinimized { toggleMinimize() }
+
+        let alert = NSAlert()
+        alert.messageText = "Send this reply to \(pending.chatName)?"
+        alert.informativeText =
+            "The investigation finished. Edit the message if needed, then send it to the "
+            + "Lark channel — nothing has been posted yet."
+        alert.addButton(withTitle: "Send to Lark")
+        alert.addButton(withTitle: "Discard")
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 460, height: 150))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 460, height: 150))
+        editor.string = reply
+        editor.font = Theme.font(12)
+        editor.isRichText = false
+        editor.isEditable = true
+        scroll.documentView = editor
+        alert.accessoryView = scroll
+        alert.window.initialFirstResponder = editor
+
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else {
+                debugLog("im auto investigate reply discarded")
+                return
+            }
+            let text = editor.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            self.sendChannelReply(text, pending: pending)
+        }
+    }
+
+    /// Posts the confirmed reply on the channel, in the thread when the message came from
+    /// one. Runs the CLI off the main queue.
+    private func sendChannelReply(_ text: String, pending: AutoInvestigation) {
+        guard let account = profiles.first(where: { $0.name == activeProfileName })?.im else {
+            flashStatus("NO IM ACCOUNT", tone: .bad)
+            return
+        }
+        var arguments = "im +messages-reply --message-id "
+            + PiLauncher.shellQuote(pending.messageID)
+            + " --text " + PiLauncher.shellQuote(text)
+        if pending.inThread { arguments += " --reply-in-thread" }
+        let command = imCommand(account, arguments)
+        flashStatus("SENDING REPLY…", tone: .ok)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let result = ImCLI.run(command, timeout: 40)
+            debugLog(
+                "im auto investigate send chat=\(pending.chatID) status=\(result.status) "
+                    + "chars=\(text.count)"
+            )
+            DispatchQueue.main.async {
+                if result.status == 0 {
+                    self.flashStatus("REPLY SENT", tone: .ok)
+                } else {
+                    self.flashStatus("SEND FAILED", tone: .bad)
+                    self.showAlert(
+                        title: "Could not send the reply",
+                        message: result.stderr.isEmpty ? "lark-cli exited \(result.status)" : result.stderr
+                    )
+                }
+            }
+        }
+    }
+
+
+    /// Flips the profile's auto-investigate flag. Persisted in profiles.conf next to the
+    /// rest of the IM keys, so it survives a restart.
+    @objc private func toggleAutoInvestigate() {
+        guard let index = profiles.firstIndex(where: { $0.name == activeProfileName }),
+              var account = profiles[index].im else { return }
+        account.autoInvestigate.toggle()
+        profiles[index].im = account
+        profileStore.save(active: activeProfileName, profiles: profiles)
+        debugLog(
+            "im auto investigate \(account.autoInvestigate ? "on" : "off") "
+                + "profile=\(activeProfileName)"
+        )
+        flashStatus(
+            account.autoInvestigate ? "AUTO INVESTIGATE ON" : "AUTO INVESTIGATE OFF",
+            tone: account.autoInvestigate ? .ok : .warn
+        )
+        applyAutoInvestigateButton()
+        rebuildProfileMenu()
+    }
+
+    private func applyAutoInvestigateButton() {
+        let on = profiles.first(where: { $0.name == activeProfileName })?.im?.autoInvestigate == true
+        autoInvestigateButton.setSymbol(
+            "wand.and.stars",
+            size: 14,
+            tint: on ? Theme.accent : Theme.textSecondary
+        )
+        autoInvestigateButton.baseFill = on ? Theme.accentSoft : Theme.field
+        autoInvestigateButton.toolTip = on
+            ? "Auto investigate is on — every new channel message is investigated, and the reply is confirmed before it is sent"
+            : "Auto investigate new channel messages (the reply is confirmed before sending)"
+        autoInvestigateButton.needsDisplay = true
     }
 
     // MARK: Thread sync (IM profiles)
@@ -10164,6 +10459,23 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                     + "thinking=\(tab.thinkingText.count) show=\(tab.showThinking) "
                     + "segments=\(tab.turnSegments.count)"
             )
+            // An automatic investigation ends here: offer its drafted reply — but never
+            // when the turn failed, or the failure text would be offered as a channel
+            // message.
+            if let pending = tab.autoInvestigation {
+                tab.autoInvestigation = nil
+                if let error = tab.lastError, !error.isEmpty {
+                    debugLog(
+                        "im auto investigate reply skipped (turn failed): \(error.prefix(120))"
+                    )
+                } else {
+                    presentAutoInvestigateReply(
+                        tab,
+                        pending: pending,
+                        answer: finalText.isEmpty ? tab.responseText : finalText
+                    )
+                }
+            }
 
         case "tool_execution_start":
             let name = record["toolName"] as? String ?? "tool"
@@ -13118,7 +13430,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let hiddenViews: [NSView] = [
             tabBar, statusLabel, targetLabel, terminalTitleLabel,
             directoryPopup, modelPopup, modelRefreshButton, thinkingPopup, pidLabel, sessionIcon, sessionLabel,
-            sessionPopup, newSessionButton, syncThreadsButton, headerDivider,
+            sessionPopup, newSessionButton, syncThreadsButton, autoInvestigateButton,
+            headerDivider,
             responseButton, responseDivider, queryPopup, thinkingButton, responseWebView,
             responseCopyButton, responseDownloadButton, responseExpandButton,
             footerView, terminalButton, panelButton, hideButton, compactButton,
@@ -13409,11 +13722,20 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             sessionIcon.frame = NSRect(x: 18, y: sessionRowY + 9, width: 18, height: 18)
             sessionLabel.frame = NSRect(x: 42, y: sessionRowY + 9, width: 70, height: 18)
             let plusSize: CGFloat = 34
-            // The sync button only exists for IM profiles, so "+" keeps the right
-            // edge when it is hidden.
+            // The IM-only buttons sit after "+", so it keeps the right edge when they
+            // are hidden.
             syncThreadsButton.isHidden = !activeProfileIsIm
+            autoInvestigateButton.isHidden = !activeProfileIsIm
+            applyAutoInvestigateButton()
             var rightEdge = width - 16
             if activeProfileIsIm {
+                autoInvestigateButton.frame = NSRect(
+                    x: rightEdge - plusSize,
+                    y: sessionRowY,
+                    width: plusSize,
+                    height: plusSize
+                )
+                rightEdge = autoInvestigateButton.frame.minX - 6
                 syncThreadsButton.frame = NSRect(
                     x: rightEdge - plusSize,
                     y: sessionRowY,

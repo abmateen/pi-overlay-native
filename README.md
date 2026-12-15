@@ -152,6 +152,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **Connect to Remote Host…** | Folder dropdown → run `pi --mode rpc` on another machine over SSH (see [Remote sessions](#remote-sessions-ssh)) |
 | **＋ next to Sessions** | Start a new conversation in the active tab (like `/new`) |
 | **⟳ next to ＋** | IM profiles only: take the 5 newest channel conversations that have no session and give each an empty one; press again for the next 5 (see [Messages become sessions](#messages-become-sessions)) |
+| **🪄 next to ⟳** | IM profiles only: **Auto investigate**. On, every incoming channel message is investigated in that chat's tab; when the turn settles a sheet offers the drafted `REPLY:` line for editing and sending. Nothing is posted without that confirmation |
 | **Prompt history dropdown** | Show the answer for a previous user prompt, or **Latest answer** |
 | **Profile dropdown** | Switch, create, rename, or delete profiles; each profile owns its tab set, and the menu lists local workspaces and chat (IM) profiles in two sections |
 | **New IM Profile…** | Create a tab-owning profile that also carries a Lark CLI path, a signed-in account, and the event command its streamer runs |
@@ -734,8 +735,8 @@ active = daily
   missing, the first profile is used.
 - Each `[name]` section owns the tab lines that follow it.
 - Optional `provider = lark`, `cli = …`, `user = …`, `user_id = …`, `app = …`,
-  `app_id = …`, `event = …`, `watch = …`, `root = …`, `sync = …`, `sessions = …`
-  and `bot = …` lines mark an IM profile; they come before its tab lines. `event` is
+  `app_id = …`, `event = …`, `watch = …`, `root = …`, `sync = …`, `sessions = …`,
+  `bot = …` and `investigate = on` lines mark an IM profile; they come before its tab lines. `event` is
   the shell command its event streamer runs, `watch` adds event keys (one child each),
   `root` is the folder a newly joined chat gets a tab in, `sync` is how many
   conversations one ⟳ press creates (default 5), `sessions` is `messages` (default) or
@@ -951,7 +952,28 @@ messages, and the message itself still lands in the unread queue as usual.
   that was opened earlier — brings that session to the front instead of creating a
   second one: the tab for that chat is activated and, if it was showing another
   session, switched to it through `switch_session` (or a restart when the child is not
-  running). Never mid-turn: then it only flashes `MENTION · BUSY`. Its metadata records `via = mention`. Detection compares
+  running). Never mid-turn: then it only flashes `MENTION · BUSY`.
+
+#### Auto investigate
+
+The 🪄 toggle at the end of the Sessions row (**Auto investigate**, `investigate = on`
+in `profiles.conf`, off by default) turns every incoming channel message into a turn in
+that chat's tab:
+
+1. the message is queued for the unread badge as usual, and the chat's tab and session
+   are created if they do not exist yet (starting that tab's `pi` child in the
+   background when it has none);
+2. the session is asked to investigate — what the message means, what is wrong, what to
+   do — and to end with a single `REPLY:` line holding a short, channel-ready answer;
+3. when the turn settles, a sheet shows that `REPLY:` line in an editable box with
+   **Send to Lark** and **Discard**. Nothing is posted until Send, and it is posted as a
+   reply to the message that triggered it (`+messages-reply`, in the thread when the
+   message came from one).
+
+Safeguards: messages sent by **this bot** are never investigated, so its own replies
+cannot loop; a turn that fails shows no sheet (the failure text is never offered as a
+channel message); and everything is logged as `im auto investigate …` /
+`im auto investigate ready … reply=…` / `im auto investigate send …`. Its metadata records `via = mention`. Detection compares
   `mentions[].id` with the bot's own open id, which is learned once per profile from
   the chat's bot list (`+chat-members-list --member-types bot` reports `app_id` beside
   `member_id`) and cached in `im-chats.json` under `bots`; `bot = ou_…` in
