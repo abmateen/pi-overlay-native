@@ -2545,9 +2545,15 @@ enum ImEventPayload {
     static func chatAddition(from event: [String: Any]) -> (chatID: String, name: String)? {
         let chatID = string(["chat_id"], in: event)
         guard !chatID.isEmpty else { return nil }
-        var name = string(["name", "chat_name"], in: event)
+        var name = string(["name", "chat_name", "chat_title"], in: event)
         if name.isEmpty { name = localizedName(from: event) }
-        return (chatID, name.isEmpty ? chatID : name)
+        // An empty name is returned as empty, not replaced by the chat id: the caller
+        // resolves the real name (`im chats get`) and only falls back to the profile
+        // folder when there is none. Substituting the id here made the folder
+        // `oc_…` — or, for an already root-mapped chat, kept it at the root and then
+        // reported "tab exists" with no tab to show.
+        if name == chatID { name = "" }
+        return (chatID, name)
     }
 
     /// Groups can carry translated names; English first, then whatever exists.
@@ -7363,6 +7369,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         // The mention detector needs the bot's own open id; resolve it in the
         // background the first time this profile's stream starts.
         learnImBotIdentity(profile: name, account: account)
+        // Chats first seen through a message share the profile folder until their name
+        // is known; give them their own folder and tab.
+        repairImChatFolders(profile: name, account: account)
 
         if let existing = imStreamers[name] {
             // Any child still up is reused as-is; only missing ones are launched.
@@ -7561,16 +7570,118 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             debugLog("im chat added profile=\(profile) without chat_id, ignored")
             return
         }
-        guard let folder = ensureChatFolder(
-            chatID: info.chatID,
-            name: info.name,
-            profile: profile
-        ) else { return }
+        debugLog(
+            "im chat added profile=\(profile) chat=\(info.chatID) name='\(info.name)'"
+        )
+        if info.name.isEmpty {
+            // Not every `im.chat.member.bot.added_v1` record carries the chat's name. Ask
+            // the chat list for it, then create the folder and the tab.
+            resolveImChatName(chatID: info.chatID, profile: profile) { [weak self] name in
+                self?.finishChatAddition(chatID: info.chatID, name: name, profile: profile)
+            }
+            return
+        }
+        finishChatAddition(chatID: info.chatID, name: info.name, profile: profile)
+    }
 
+    private func finishChatAddition(chatID: String, name: String, profile: String) {
+        guard let folder = ensureChatFolder(chatID: chatID, name: name, profile: profile) else {
+            return
+        }
+        debugLog(
+            "im chat resolved profile=\(profile) chat=\(chatID) name='\(name)' "
+                + "folder=\(folder.path)"
+        )
         if profile == activeProfileName {
             flashStatus("NEW CHAT · \(folder.lastPathComponent)", tone: .ok)
         }
         updateStatusItem()
+    }
+
+    /// The chat's display name from Lark, for an event that did not carry one.
+    private func resolveImChatName(
+        chatID: String,
+        profile: String,
+        completion: @escaping (String) -> Void
+    ) {
+        guard let account = profiles.first(where: { $0.name == profile })?.im else {
+            completion("")
+            return
+        }
+        let command = imCommand(
+            account,
+            "im chats get --chat-id \(PiLauncher.shellQuote(chatID)) --format json"
+        )
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = ImCLI.run(command, timeout: 20)
+            var name = ""
+            if result.status == 0,
+               let json = self?.imJSON(result.stdout),
+               let data = json["data"] as? [String: Any],
+               let value = data["name"] as? String {
+                name = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                debugLog(
+                    "im chat name lookup failed profile=\(profile) chat=\(chatID) "
+                        + "status=\(result.status)"
+                )
+            }
+            DispatchQueue.main.async { completion(name) }
+        }
+    }
+
+    /// Gives every chat that is sharing the profile's own folder (first seen through a
+    /// message, before its name was known) its own folder and tab. One `+chat-list` call
+    /// when the stream starts, cached in im-chats.json, so it runs once per chat.
+    private func repairImChatFolders(profile: String, account: ImAccount) {
+        let rootMapped = imChats.chatIDs(profile: profile).filter { chatID in
+            guard let folder = imChats.chatFolder(profile: profile, chatID: chatID),
+                  let index = profiles.firstIndex(where: { $0.name == profile }) else { return false }
+            return folder.standardizedFileURL.path == imRootDirectory(for: profiles[index])
+                .standardizedFileURL.path
+        }
+        guard !rootMapped.isEmpty else { return }
+
+        let command = imCommand(account, "im +chat-list --format json --page-all")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let result = ImCLI.run(command, timeout: 30)
+            guard result.status == 0,
+                  let json = self.imJSON(result.stdout),
+                  let data = json["data"] as? [String: Any],
+                  let chats = (data["chats"] ?? data["items"]) as? [[String: Any]] else {
+                debugLog("im chat repair skipped profile=\(profile) status=\(result.status)")
+                return
+            }
+            var names: [String: String] = [:]
+            for chat in chats {
+                if let id = chat["chat_id"] as? String,
+                   let name = chat["name"] as? String,
+                   !name.isEmpty {
+                    names[id] = name
+                }
+            }
+            DispatchQueue.main.async {
+                var repaired = 0
+                for chatID in rootMapped {
+                    guard let name = names[chatID], !name.isEmpty else { continue }
+                    if let folder = self.ensureChatFolder(chatID: chatID, name: name, profile: profile) {
+                        repaired += 1
+                        debugLog(
+                            "im chat repaired profile=\(profile) chat=\(chatID) "
+                                + "name='\(name)' folder=\(folder.path)"
+                        )
+                    }
+                }
+                if repaired > 0 {
+                    if profile == self.activeProfileName {
+                        self.flashStatus("CHAT FOLDERS REPAIRED", tone: .ok)
+                    }
+                    self.rebuildProfileMenu()
+                    self.updateStatusItem()
+                }
+            }
+        }
     }
 
     /// Resolves the folder a chat owns, creating it and its tab the first time the
@@ -7581,20 +7692,37 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         guard mode == .selfHost, !isPreviewMode else { return nil }
         guard let index = profiles.firstIndex(where: { $0.name == profile }) else { return nil }
 
+        let root = imRootDirectory(for: profiles[index])
+        let isRoot: (URL) -> Bool = {
+            $0.standardizedFileURL.path == root.standardizedFileURL.path
+        }
+
         // Known chat: the folder was created when the bot was added, possibly in an
         // earlier run of the overlay.
         if let known = imChats.chatFolder(profile: profile, chatID: chatID),
            FileManager.default.fileExists(atPath: known.path) {
-            addChatTabIfMissing(known, profile: profile, index: index)
-            return known
+            // A chat first seen through a message has no name and is mapped to the
+            // profile's own folder. Once a name arrives it gets a folder of its own
+            // instead of staying mixed into the root — otherwise adding a bot to such a
+            // chat just reported "tab exists" at the root and no tab appeared.
+            if name.isEmpty || name == chatID || !isRoot(known) {
+                addChatTabIfMissing(known, profile: profile, index: index)
+                return known
+            }
+            debugLog(
+                "im chat folder upgraded profile=\(profile) chat=\(chatID) "
+                    + "from=\(known.path) name=\(name)"
+            )
         }
 
-        let root = imRootDirectory(for: profiles[index])
         // Without a name (a message event has only `chat_id`) the chat shares the
         // profile's own folder rather than getting a folder full of chat ids.
-        let url = name.isEmpty
+        let usableName = name == chatID ? "" : name
+        let url = usableName.isEmpty
             ? root
-            : root.appendingPathComponent(ImEventPayload.directoryName(for: name, chatID: chatID))
+            : root.appendingPathComponent(
+                ImEventPayload.directoryName(for: usableName, chatID: chatID)
+            )
 
         if url.path != root.path {
             do {
