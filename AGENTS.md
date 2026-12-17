@@ -182,6 +182,15 @@ cheapest way to see what actually arrived.
   (`tty_overlay_native`), so renaming the binary breaks the "kill the old overlay"
   path.
 
+## Feature flag
+
+`FeatureFlags.im` (`pi_overlay_native.swift`) gates the Lark/IM profile features. The
+Makefile passes `-D IM_DISABLED` for `universal`/`stage`/`package` (release builds);
+`make IM=1 universal` keeps them, and `PI_OVERLAY_IM=0` disables at runtime. When it is
+off: no IM menu items, no `⟳`/`🪄` buttons, no footer Lark pill, and no event stream is
+started. IM keys in `profiles.conf` are still parsed and saved — the flag hides the
+features, it does not drop the configuration.
+
 ## Conventions
 
 - Swift: 4-space indent, `// MARK:` sections, comments explain *why* (the trade-off,

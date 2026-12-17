@@ -1092,6 +1092,24 @@ The first IM build used a separate `im-profiles.conf`. On the next launch those
 entries are imported into `profiles.conf` as tab-owning IM profiles, and the old
 file is renamed to `im-profiles.conf.migrated`.
 
+### Building without the Lark / IM features
+
+Release builds compile the IM profile features out. The Makefile passes
+`-D IM_DISABLED` to the `universal`, `stage` and `package` targets; the dev `make`
+target keeps them. `make IM=1 universal` builds a distribution **with** them, and
+`PI_OVERLAY_IM=0` turns them off at runtime in a build that has them (useful for
+testing).
+
+With the flag off:
+
+- the profile menu has a single **Profiles** section and no **New IM Profile…**;
+- the Sessions row has no `⟳` sync or `🪄` auto-investigate button, and the footer has
+  no `Lark …` pill — an IM profile behaves like an ordinary workspace profile;
+- no `lark-cli event consume` child is ever started, so nothing subscribes to the chat
+  event bus;
+- the IM keys in `profiles.conf` are still read and written, so opening a profile in a
+  build without the flag neither loses its chat account nor rewrites it.
+
 ### Limitations
 
 Because RPC is headless, the overlay is the pi UI:

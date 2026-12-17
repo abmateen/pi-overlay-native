@@ -48,6 +48,35 @@ enum PiPaths {
 }
 
 // ---------------------------------------------------------------------------
+// Feature flags
+// ---------------------------------------------------------------------------
+
+/// Build-time switch for the Lark / IM profile features.
+///
+/// Release builds pass `-D IM_DISABLED` (the Makefile does it for `universal`,
+/// `stage` and `package`; `make IM=1 universal` keeps them), which removes the IM
+/// entry points from the UI and stops the event stream from ever starting. The
+/// profiles.conf IM keys are still parsed and written, so an IM profile opened in a
+/// build without the flag just behaves like an ordinary workspace profile instead of
+/// losing its configuration.
+///
+/// `PI_OVERLAY_IM=0` turns the features off at runtime in a build that has them, for
+/// testing without a rebuild.
+enum FeatureFlags {
+    static let im: Bool = {
+        #if IM_DISABLED
+        return false
+        #else
+        if let raw = ProcessInfo.processInfo.environment["PI_OVERLAY_IM"]?.lowercased(),
+           raw == "0" || raw == "off" || raw == "false" {
+            return false
+        }
+        return true
+        #endif
+    }()
+}
+
+// ---------------------------------------------------------------------------
 // Theme
 // ---------------------------------------------------------------------------
 
@@ -5995,7 +6024,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// Whether the visible profile carries a chat account, which is what the
     /// thread-sync button needs.
     private var activeProfileIsIm: Bool {
-        profiles.first(where: { $0.name == activeProfileName })?.isIm == true
+        FeatureFlags.im && profiles.first(where: { $0.name == activeProfileName })?.isIm == true
     }
 
     private func hasSession(for key: String) -> Bool {
@@ -7028,16 +7057,21 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         // Local workspaces and chat accounts are different kinds of profile, so the
         // menu lists them in two sections instead of one mixed run of names.
-        addProfileSection(
-            title: "Local profiles",
-            profiles: profiles.filter { !$0.isIm },
-            to: menu
-        )
-        addProfileSection(
-            title: "Chat profiles",
-            profiles: profiles.filter { $0.isIm },
-            to: menu
-        )
+        if FeatureFlags.im {
+            addProfileSection(
+                title: "Local profiles",
+                profiles: profiles.filter { !$0.isIm },
+                to: menu
+            )
+            addProfileSection(
+                title: "Chat profiles",
+                profiles: profiles.filter { $0.isIm },
+                to: menu
+            )
+        } else {
+            // Without the feature there is no chat/local distinction to make.
+            addProfileSection(title: "Profiles", profiles: profiles, to: menu)
+        }
 
         menu.addItem(.separator())
 
@@ -7073,14 +7107,16 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         new.target = self
         menu.addItem(new)
 
-        let newIm = NSMenuItem(
-            title: "New IM Profile…",
-            action: #selector(newImProfile),
-            keyEquivalent: ""
-        )
-        newIm.target = self
-        newIm.toolTip = "Configure a chat CLI and the account it should use"
-        menu.addItem(newIm)
+        if FeatureFlags.im {
+            let newIm = NSMenuItem(
+                title: "New IM Profile…",
+                action: #selector(newImProfile),
+                keyEquivalent: ""
+            )
+            newIm.target = self
+            newIm.toolTip = "Configure a chat CLI and the account it should use"
+            menu.addItem(newIm)
+        }
 
         let rename = NSMenuItem(
             title: "Rename Profile…",
@@ -7105,7 +7141,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         profilePopup.title = activeProfileIsIm ? "💬 \(activeProfileName)" : activeProfileName
         applyAutoInvestigateButton()
         var tooltip = "Profile: \(activeProfileName) — its tabs are shown to the right"
-        if let im = profiles.first(where: { $0.name == activeProfileName })?.im {
+        if FeatureFlags.im, let im = profiles.first(where: { $0.name == activeProfileName })?.im {
             tooltip += "\n\(im.providerDisplayName) · \(im.cliPath)"
             tooltip += "\nAccount: \(im.accountDescription)"
             tooltip += "\n\(imStreamStatusLine(for: activeProfileName, account: im))"
@@ -7145,7 +7181,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             item.representedObject = profile.name
             item.state = profile.name == activeProfileName ? .on : .off
 
-            if let im = profile.im {
+            if FeatureFlags.im, let im = profile.im {
                 var lines = [
                     "\(im.providerDisplayName) · \(im.cliPath)",
                     "Account: \(im.accountDescription)",
@@ -7336,6 +7372,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     }
 
     @objc private func newImProfile() {
+        guard FeatureFlags.im else {
+            flashStatus("IM PROFILES DISABLED", tone: .warn)
+            return
+        }
         if isMinimized { toggleMinimize() }
 
         let editor = ImProfileEditor(existingNames: Set(profiles.map { $0.name }))
@@ -7458,6 +7498,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// twice; that is why this never starts what is already running (and why the
     /// start is not tied to the profile becoming visible again).
     private func ensureImStreamer(for name: String, reason: String) {
+        guard FeatureFlags.im else { return }
         guard mode == .selfHost, !isPreviewMode else { return }
         guard let account = profiles.first(where: { $0.name == name })?.im else { return }
         // No default for this provider and nothing configured: say so in the log
@@ -8214,7 +8255,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// Start/Stop button in the footer: pauses or resumes this profile's channel event
     /// stream. Paused is kept in memory, so the streams are on again after a restart.
     private func toggleImEventStream() {
-        guard mode == .selfHost, activeProfileIsIm else { return }
+        guard mode == .selfHost, activeProfileIsIm, FeatureFlags.im else { return }
         let name = activeProfileName
         guard let account = profiles.first(where: { $0.name == name })?.im,
               !account.resolvedEventCommands.isEmpty else {
@@ -8466,7 +8507,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// no session yet an empty one — the catch-up path for threads that started
     /// while the overlay was not running (or before the event stream existed).
     @objc private func syncChatThreads() {
-        guard mode == .selfHost else { return }
+        guard mode == .selfHost, FeatureFlags.im else { return }
         guard let account = profiles.first(where: { $0.name == activeProfileName })?.im else {
             flashStatus("NOT AN IM PROFILE", tone: .warn)
             return
@@ -9155,10 +9196,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             let local = rows.filter { row in
                 profiles.first(where: { $0.name == row.name })?.isIm != true
             }
-            let chats = rows.filter { row in
+            let chats = FeatureFlags.im ? rows.filter { row in
                 profiles.first(where: { $0.name == row.name })?.isIm == true
-            }
-            for (title, section) in [("Local profiles", local), ("Chat profiles", chats)] {
+            } : []
+            let sections: [(String, [(name: String, tabs: [RpcTab])])] = FeatureFlags.im
+                ? [("Local profiles", local), ("Chat profiles", chats)]
+                : [("Profiles", rows)]
+            for (title, section) in sections {
                 guard !section.isEmpty else { continue }
                 menu.addItem(profileSectionHeader(title))
                 for row in section {
