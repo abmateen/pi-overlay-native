@@ -321,6 +321,15 @@ final class FooterView: NSView {
     /// `⏳3s` while still waiting. This is the number a local model makes obvious.
     var firstTokenText: String?
     var firstTokenIsWaiting = false
+    /// IM profiles only: state of the channel event stream (`Lark 2/2 · 27 ev`) and the
+    /// Start/Stop button next to it.
+    var imStreamText: String?
+    var imStreamRunning = false
+    var imStreamPaused = false
+    var onImToggle: (() -> Void)?
+
+    private var imButtonRect: NSRect = .zero
+    private var imTextRect: NSRect = .zero
 
     private static let font = Theme.mono(11, .medium)
     private static let meterWidth: CGFloat = 56
@@ -400,12 +409,35 @@ final class FooterView: NSView {
         // The rate stays pinned right; the first-token clock sits just left of it.
         let rightWidth = rateWidth + (firstWidth > 0 ? gap + firstWidth : 0)
 
+        // IM stream status + its Start/Stop button, in the space between the left
+        // cluster and the rate. Hidden when the window is too narrow for it.
+        let imAttrs: [NSAttributedString.Key: Any] = [
+            .font: Self.font,
+            .foregroundColor: imStreamRunning
+                ? Theme.textSecondary
+                : (imStreamPaused ? Theme.warn : Theme.textTertiary),
+        ]
+        let imString = (imStreamText ?? "") as NSString
+        let imWidth = imStreamText == nil ? 0 : imString.size(withAttributes: imAttrs).width
+        let imButtonTitle = (imStreamRunning ? "Stop" : "Start") as NSString
+        let imButtonAttrs: [NSAttributedString.Key: Any] = [
+            .font: Theme.font(10, .semibold),
+            .foregroundColor: imStreamRunning ? Theme.bad : Theme.accent,
+        ]
+        let imButtonTextWidth = imButtonTitle.size(withAttributes: imButtonAttrs).width
+        let imButtonWidth = imButtonTextWidth + 16
+        let imButtonHeight: CGFloat = 18
+        let imDot: CGFloat = 6
+        let imGap: CGFloat = 6
+        let imTotal = imWidth > 0 ? imDot + imGap + imWidth + 8 + imButtonWidth : 0
+
         // Drop the meter when the window is too narrow for meter + both texts.
         let showMeter = bounds.width >= Self.inset + Self.meterWidth + gap
             + contextWidth + (savedWidth > 0 ? gap + savedWidth : 0) + 18 + rightWidth + Self.inset
         let textTop = (height - (Self.font.ascender - Self.font.descender)) / 2
 
         var x = Self.inset
+        var imX = x + 0
         if showMeter {
             let track = NSRect(
                 x: x,
@@ -435,6 +467,54 @@ final class FooterView: NSView {
            x + contextWidth + gap + savedWidth + 18 <= bounds.width - Self.inset - rightWidth {
             savedString.draw(at: NSPoint(x: x + contextWidth + gap, y: textTop), withAttributes: savedAttrs)
         }
+
+        imButtonRect = .zero
+        imTextRect = .zero
+        if imTotal > 0 {
+            let leftEnd = x + contextWidth
+                + (savedString != nil && savedWidth > 0 ? gap + savedWidth : 0)
+            let candidate = leftEnd + 18
+            let rightStart = bounds.width - Self.inset - rightWidth
+            if candidate + imTotal <= rightStart - 12 {
+                imX = candidate
+                let dotY = (height - imDot) / 2
+                (imStreamRunning ? Theme.ok : (imStreamPaused ? Theme.warn : Theme.textTertiary))
+                    .setFill()
+                NSBezierPath(ovalIn: NSRect(x: imX, y: dotY, width: imDot, height: imDot)).fill()
+                imString.draw(
+                    at: NSPoint(x: imX + imDot + imGap, y: textTop),
+                    withAttributes: imAttrs
+                )
+                imTextRect = NSRect(
+                    x: imX,
+                    y: 0,
+                    width: imDot + imGap + imWidth,
+                    height: height
+                )
+                let buttonX = imX + imDot + imGap + imWidth + 8
+                let buttonRect = NSRect(
+                    x: buttonX,
+                    y: (height - imButtonHeight) / 2,
+                    width: imButtonWidth,
+                    height: imButtonHeight
+                )
+                let path = Theme.rounded(buttonRect, imButtonHeight / 2)
+                (imStreamRunning ? Theme.fieldAlt : Theme.accentSoft).setFill()
+                path.fill()
+                (imStreamRunning ? Theme.borderStrong : Theme.accent).setStroke()
+                path.lineWidth = 1
+                path.stroke()
+                imButtonTitle.draw(
+                    at: NSPoint(
+                        x: buttonRect.midX - imButtonTextWidth / 2,
+                        y: buttonRect.midY - (Theme.font(10, .semibold).ascender
+                            - Theme.font(10, .semibold).descender) / 2
+                    ),
+                    withAttributes: imButtonAttrs
+                )
+                imButtonRect = buttonRect
+            }
+        }
         if firstWidth > 0 {
             firstString.draw(
                 at: NSPoint(
@@ -448,6 +528,22 @@ final class FooterView: NSView {
             at: NSPoint(x: bounds.width - Self.inset - rateWidth, y: textTop),
             withAttributes: rateAttrs
         )
+    }
+
+    /// The Start/Stop pill is the only clickable part of the footer.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard !imButtonRect.isEmpty, imButtonRect.contains(point) else { return }
+        onImToggle?()
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if !imButtonRect.isEmpty {
+            addCursorRect(imButtonRect, cursor: .pointingHand)
+        }
     }
 }
 
@@ -3121,6 +3217,8 @@ final class ImEventStreamer {
     }
 
     var isRunning: Bool { children.contains { $0.isRunning } }
+    var runningCount: Int { children.filter { $0.isRunning }.count }
+    var totalCount: Int { commands.count }
     var eventCount: Int { children.reduce(0) { $0 + $1.eventCount } }
     var pids: [Int32] { children.filter { $0.isRunning }.map { $0.pid } }
 
@@ -5871,6 +5969,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// dropped bus connection). Re-selecting the profile restarts dead children, but
     /// nothing did that while the profile simply stayed open, so the 429 that killed
     /// `bot_added` at startup left it dead for hours.
+    /// Profiles whose channel event stream the user stopped from the footer. Kept in
+    /// memory only, so starting the overlay again resumes streaming: the button is a
+    /// "pause for now" control, not a saved setting.
+    private var imStreamPaused: Set<String> = []
     private var imStreamRetries: [String: Int] = [:]
     private var imStreamRetryScheduled: Set<String> = []
     private static let imStreamRetryDelays: [TimeInterval] = [15, 45, 120]
@@ -6515,6 +6617,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         super.init()
 
+        footerView.onImToggle = { [weak self] in self?.toggleImEventStream() }
         window.delegate = self
         keyTape.controller = self
         commandPalette.onAccept = { [weak self] command in
@@ -7365,6 +7468,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             debugLog("im stream skipped profile=\(name) reason=\(why)")
             return
         }
+        guard !imStreamPaused.contains(name) else {
+            debugLog("im stream skipped profile=\(name) reason=paused from the footer")
+            return
+        }
 
         // The mention detector needs the bot's own open id; resolve it in the
         // background the first time this profile's stream starts.
@@ -7403,9 +7510,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             )
             self.rebuildProfileMenu()
             self.updateStatusItem()
-            if name == self.activeProfileName {
+            if name == self.activeProfileName, !self.imStreamPaused.contains(name) {
                 self.flashStatus(status == 0 ? "IM STREAM CLOSED" : "IM STREAM EXITED", tone: .warn)
             }
+            self.updateFooter()
             self.scheduleImStreamRetry(profile: name, streamer: streamer)
         }
         // Store before starting: `start()` can fail, and the tooltip should be
@@ -7434,6 +7542,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// this returns immediately.
     private func scheduleImStreamRetry(profile: String, streamer: ImEventStreamer) {
         guard imStreamers[profile] === streamer else { return }
+        guard !imStreamPaused.contains(profile) else { return }
         let attempts = imStreamRetries[profile, default: 0]
         guard attempts < Self.imStreamRetryDelays.count else {
             debugLog("im stream retry give-up profile=\(profile) attempts=\(attempts)")
@@ -7474,6 +7583,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         imInbox.removeValue(forKey: name)
         imStreamRetries.removeValue(forKey: name)
         imStreamRetryScheduled.remove(name)
+        imStreamPaused.remove(name)
     }
 
     /// Moves a stream to the profile's new name. The child keeps the environment
@@ -7549,12 +7659,14 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             // A lifecycle event with no body (ready, member left, reaction): the
             // streamer already counted it, which is what proves the pipe is alive.
             updateStatusItem()
+            updateFooter()
             return
         }
 
         enqueueImMessage(text, profile: profile)
         maybeAutoInvestigate(event: event, profile: profile, text: text)
         updateStatusItem()
+        updateFooter()
     }
 
     /// Creates the tab for a chat the bot was added to.
@@ -8095,6 +8207,44 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         )
         guard !title.isEmpty else { return nil }
         return (title, (root["message_app_link"] as? String) ?? "")
+    }
+
+    // MARK: Event stream control (footer, IM profiles)
+
+    /// Start/Stop button in the footer: pauses or resumes this profile's channel event
+    /// stream. Paused is kept in memory, so the streams are on again after a restart.
+    private func toggleImEventStream() {
+        guard mode == .selfHost, activeProfileIsIm else { return }
+        let name = activeProfileName
+        guard let account = profiles.first(where: { $0.name == name })?.im,
+              !account.resolvedEventCommands.isEmpty else {
+            flashStatus("NO EVENT STREAM CONFIGURED", tone: .warn)
+            return
+        }
+
+        if imStreamPaused.contains(name) {
+            imStreamPaused.remove(name)
+            imStreamRetries.removeValue(forKey: name)
+            debugLog("im stream started from the footer profile=\(name)")
+            ensureImStreamer(for: name, reason: "footer start")
+            flashStatus("LARK EVENTS STARTED", tone: .ok)
+        } else if let streamer = imStreamers[name], streamer.isRunning {
+            imStreamPaused.insert(name)
+            streamer.stop()
+            debugLog("im stream stopped from the footer profile=\(name)")
+            flashStatus("LARK EVENTS STOPPED", tone: .warn)
+        } else {
+            // Nothing running (it exited, or never started): this is the start button.
+            imStreamPaused.remove(name)
+            imStreamRetries.removeValue(forKey: name)
+            debugLog("im stream started from the footer profile=\(name)")
+            ensureImStreamer(for: name, reason: "footer start")
+            flashStatus("LARK EVENTS STARTED", tone: .ok)
+        }
+        footerSignature = ""
+        updateFooter()
+        rebuildProfileMenu()
+        updateStatusItem()
     }
 
     // MARK: Auto investigate (IM profiles)
@@ -12161,7 +12311,35 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let firstToken = tab.map(Self.firstTokenLabel(for:)) ?? ""
         let waiting = tab.map { Self.firstTokenLabel(for: $0).hasPrefix("⏳") } ?? false
 
+        // Channel event stream state, IM profiles only: `Lark 2/2 · 27 ev`, with a
+        // Start/Stop pill drawn next to it in the footer.
+        var imText: String?
+        var imRunning = false
+        var imPaused = false
+        if let preview = previewImStatus {
+            imText = preview.text
+            imRunning = preview.running
+        } else if activeProfileIsIm {
+            imPaused = imStreamPaused.contains(activeProfileName)
+            if let streamer = imStreamers[activeProfileName] {
+                imRunning = streamer.isRunning
+                let running = streamer.runningCount
+                let total = streamer.totalCount
+                if imPaused {
+                    imText = "Lark paused"
+                } else if imRunning {
+                    imText = "Lark \(running)/\(total) · \(streamer.eventCount) ev"
+                } else {
+                    imText = "Lark stopped"
+                }
+            } else {
+                imText = imPaused ? "Lark paused" : "Lark not started"
+            }
+        }
+
         let signature = [
+            imText ?? "-",
+            imRunning ? "run" : "idle",
             firstToken,
             tokens.map { String($0) } ?? "-",
             window.map { String($0) } ?? "-",
@@ -12183,6 +12361,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         footerView.compactedTo = compactedTo
         footerView.firstTokenText = firstToken.isEmpty ? nil : firstToken
         footerView.firstTokenIsWaiting = waiting
+        footerView.imStreamText = imText
+        footerView.imStreamRunning = imRunning
+        footerView.imStreamPaused = imPaused
 
         var tip = "Context usage, first-token time and output token rate"
         if let tokens, let window, window > 0 {
@@ -12208,6 +12389,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if let rate {
             tip += " · \(String(format: "%.1f", rate)) tokens/s"
             tip += estimated != nil ? " (estimated from streamed characters)" : " reported by the provider"
+        }
+        if let imText {
+            tip += "\n\(imText)"
+            if let streamer = imStreamers[activeProfileName] {
+                tip += " — \(streamer.statusLine)"
+            }
+            tip += imRunning
+                ? "\nClick Stop to pause the Lark event stream"
+                : "\nClick Start to resume the Lark event stream"
         }
         footerView.toolTip = tip
         footerView.needsDisplay = true
@@ -13428,6 +13618,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
     }
 
+    /// Preview-only seed for the footer's IM stream pill (renders cannot start real
+    /// streamers).
+    private var previewImStatus: (text: String, running: Bool)?
+
     /// Has the user been told once, this run, that notifications are not arriving?
     private var warnedAboutNotifications = false
 
@@ -14282,6 +14476,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         activeProfileName = ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_IM"] == "1"
             ? "Lark · jr · Abdul Mateen"
             : "localllm"
+        if activeProfileIsIm {
+            previewImStatus = ("Lark 2/2 · 27 ev", true)
+        }
         rebuildProfileMenu()
         responseText = tab.responseText
         responseExpanded = ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_RESPONSE"] == "1"

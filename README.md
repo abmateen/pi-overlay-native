@@ -162,6 +162,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **Copy Newest Chat Message** | Profile menu, when messages are waiting: put the newest one on the clipboard. Nothing is inserted into the prompt box by itself |
 | **Clear Chat Messages (n)** | Profile menu: drop the queued chat messages for the active profile |
 | **Footer clock** | `⏳3s` while the active tab waits for its first visible output, then `🧠1.2s` (first reasoning token, shown with 💡 on) or `⚡3.6s` (first answer token, shown with 💡 off), left of the tok/s number |
+| **Footer Lark pill** | IM profiles only: `● Lark 2/2 · 27 ev [Stop]` — channel event-stream state and a Start/Stop button for this profile's subscriptions (`lark-cli event consume`) |
 | **Menu-bar icon** | Pending/completed status across profiles (icon only; the timing stays in the footer, though the tooltip and tab rows report it). **Send Test Notification** (check that banners arrive), **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
 | **Tab strip** | Switch between independent RPC sessions; **＋** opens a new tab |
 | **Cmd + V** | Paste at the caret (leading/trailing newlines are trimmed) |
@@ -195,6 +196,13 @@ The bottom strip shows two numbers for the active tab:
 - **context usage** — the current context estimate over the model's context
   window, e.g. `60.1k / 200k`, with a small meter that turns amber past 70% and
   red past 85%;
+- **channel event stream** (IM profiles only) — `● Lark 2/2 · 27 ev` with a **Stop** /
+  **Start** pill next to it: the profile's `lark-cli event consume` subscriptions, how
+  many of them are running and how many events they have delivered. Stop pauses them
+  (the dot turns orange, the label reads `Lark paused`, and a dead subscription is not
+  retried while paused); Start resumes them. Paused is kept in memory only, so a
+  restart streams again. The pill is left out when the window is too narrow to hold it
+  between the context numbers and the rate.
 - **first-token clock** — left of the rate, with a glyph that says *which* measurement
   you are looking at:
   - `⏳3s` — counts up from the moment the prompt was handed to pi until that output
