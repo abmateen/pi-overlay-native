@@ -162,6 +162,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **Copy Newest Chat Message** | Profile menu, when messages are waiting: put the newest one on the clipboard. Nothing is inserted into the prompt box by itself |
 | **Clear Chat Messages (n)** | Profile menu: drop the queued chat messages for the active profile |
 | **Footer clock** | `⏳3s` while the active tab waits for its first visible output, then `🧠1.2s` (first reasoning token, shown with 💡 on) or `⚡3.6s` (first answer token, shown with 💡 off), left of the tok/s number |
+| **Response Style** | Menu-bar menu: `Classic (light)` or `Terminal (dark, mono)` answer rendering, saved to `ui.conf` |
 | **Footer Lark pill** | IM profiles only: `● Lark 2/2 · 27 ev [Stop]` — channel event-stream state and a Start/Stop button for this profile's subscriptions (`lark-cli event consume`) |
 | **Menu-bar icon** | Pending/completed status across profiles (icon only; the timing stays in the footer, though the tooltip and tab rows report it). **Send Test Notification** (check that banners arrive), **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
 | **Tab strip** | Switch between independent RPC sessions; **＋** opens a new tab |
@@ -1109,6 +1110,26 @@ With the flag off:
   event bus;
 - the IM keys in `profiles.conf` are still read and written, so opening a profile in a
   build without the flag neither loses its chat account nor rewrites it.
+
+### Response style
+
+The answer panel renders markdown in one of two styles. `Classic` (default) is the
+light document look described above; `Terminal` is a dark, monospace, multi-colour look
+modelled on the pi TUI's answers — soft blue headings with a `#` prefix, amber bold,
+green inline code chips, blue bullets and orange numbers, console blocks with a tinted
+left border, dashed rules, blue table headers.
+
+Pick it in the menu-bar menu under **Response Style**, which is saved to
+`~/.config/pi-overlay/ui.conf`:
+
+```text
+response_style = terminal
+```
+
+or set `PI_OVERLAY_RESPONSE_STYLE=terminal` for one run without saving it (the env var
+wins over the file). Switching reloads every open response view, so the current answer
+re-renders in place. Both palettes live in `markdownClassicCSS` / `markdownTerminalCSS`
+in `pi_overlay_native.swift`, so tuning colours is a one-block edit.
 
 ### Limitations
 

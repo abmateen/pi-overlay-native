@@ -1811,6 +1811,70 @@ final class DirectoryStore {
 ///
 /// A tab may pin the conversation it is viewing by appending a tab and the
 /// session file path.
+/// How the response panel renders markdown.
+enum ResponseStyle: String {
+    /// The light document look (default).
+    case classic
+    /// A dark, monospace, terminal-style look with a calm multi-colour palette, the way
+    /// the pi TUI renders an answer: coloured headings and markers, tinted inline code
+    /// and console blocks.
+    case terminal
+}
+
+/// `~/.config/pi-overlay/ui.conf`: a flat `key = value` file for display preferences
+/// that are not part of a profile. Unknown keys are preserved on write.
+final class UiStore {
+    let url: URL
+    private var values: [String: String] = [:]
+
+    init() {
+        if let override = ProcessInfo.processInfo.environment["PI_OVERLAY_UI"],
+           !override.isEmpty {
+            url = URL(fileURLWithPath: (override as NSString).expandingTildeInPath)
+        } else if ProfileStore.isPreviewRun {
+            url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("pi-overlay-preview-ui.conf")
+        } else {
+            url = TabStore.configDirectory().appendingPathComponent("ui.conf")
+        }
+        load()
+    }
+
+    func value(_ key: String) -> String? {
+        values[key]
+    }
+
+    func set(_ key: String, to value: String) {
+        guard values[key] != value else { return }
+        values[key] = value
+        save()
+    }
+
+    private func load() {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            guard let equals = line.firstIndex(of: "=") else { continue }
+            let key = line[..<equals].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty { values[key] = value }
+        }
+    }
+
+    private func save() {
+        var lines = ["# pi-overlay: display preferences (not per profile)."]
+        for key in values.keys.sorted() {
+            lines.append("\(key) = \(values[key] ?? "")")
+        }
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
 final class TabStore {
     struct Entry {
         let path: String
@@ -5994,6 +6058,20 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// a message event (which carries only `chat_id`) still resolves to a folder
     /// after a restart.
     private let imChats = ImChatStore()
+    /// Display preferences outside profiles (e.g. the response style).
+    private let uiStore = UiStore()
+    /// Env wins over the stored setting, so a style can be tried without saving it.
+    private var responseStyle: ResponseStyle {
+        if let raw = ProcessInfo.processInfo.environment["PI_OVERLAY_RESPONSE_STYLE"]?.lowercased(),
+           let style = ResponseStyle(rawValue: raw) {
+            return style
+        }
+        if let raw = uiStore.value("response_style")?.lowercased(),
+           let style = ResponseStyle(rawValue: raw) {
+            return style
+        }
+        return .classic
+    }
     /// Retry bookkeeping for a subscription that died on its own (a 429 at subscribe, a
     /// dropped bus connection). Re-selecting the profile restarts dead children, but
     /// nothing did that while the profile simply stayed open, so the 429 that killed
@@ -6732,7 +6810,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         autoInvestigateButton.action = #selector(toggleAutoInvestigate)
         autoInvestigateButton.sendAction(on: [.leftMouseDown])
         responseWebView.navigationDelegate = self
-        responseWebView.loadHTMLString(Self.markdownHTML(), baseURL: nil)
+        responseWebView.loadHTMLString(Self.markdownHTML(style: responseStyle), baseURL: nil)
 
         if isSelfMode {
             rebuildDirectoryMenu()
@@ -9173,6 +9251,26 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         if mode == .selfHost {
             menu.addItem(.separator())
+            let styleItem = NSMenuItem(
+                title: "Response Style",
+                action: nil,
+                keyEquivalent: ""
+            )
+            let styleMenu = NSMenu()
+            for style in [ResponseStyle.classic, .terminal] {
+                let item = NSMenuItem(
+                    title: style == .terminal ? "Terminal (dark, mono)" : "Classic (light)",
+                    action: #selector(responseStyleSelected(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = style.rawValue
+                item.state = style == responseStyle ? .on : .off
+                styleMenu.addItem(item)
+            }
+            styleItem.submenu = styleMenu
+            menu.addItem(styleItem)
+
             let test = NSMenuItem(
                 title: "Send Test Notification",
                 action: #selector(statusTestNotification),
@@ -10080,7 +10178,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     private func makeBlankTab() -> RpcTab {
         let tab = RpcTab()
         tab.webView.navigationDelegate = self
-        tab.webView.loadHTMLString(Self.markdownHTML(), baseURL: nil)
+        tab.webView.loadHTMLString(Self.markdownHTML(style: responseStyle), baseURL: nil)
         tab.webView.isHidden = true
         window.contentView?.addSubview(tab.webView)
         return tab
@@ -12014,9 +12112,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         alert.beginSheetModal(for: window)
     }
 
-    private static func markdownHTML() -> String {
+    private static func markdownHTML(style: ResponseStyle) -> String {
         let js = overlayResourceURL("markdown-it.min.js")
             .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        let css = style == .terminal ? markdownTerminalCSS : markdownClassicCSS
 
         return """
         <!doctype html>
@@ -12024,27 +12123,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         <head>
         <meta charset="utf-8">
         <style>
-        :root { color-scheme: light; }
-        html, body { margin: 0; padding: 0; background: #fbfbfd; color: #18181b; }
-        body { font: 13.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
-        #content { padding: 16px 18px 20px; }
-        h1, h2, h3, h4 { margin: 0.8em 0 0.4em; line-height: 1.25; color: #101014; letter-spacing: -0.01em; }
-        h1 { font-size: 1.5em; }
-        h2 { font-size: 1.28em; }
-        h3 { font-size: 1.12em; }
-        p { margin: 0.55em 0; line-height: 1.55; }
-        ul, ol { margin: 0.55em 0; padding-left: 1.5em; }
-        li { margin: 0.18em 0; line-height: 1.5; }
-        table { border-collapse: collapse; width: 100%; margin: 0.7em 0; font-size: 12.5px; }
-        th, td { border: 1px solid #e4e4ea; padding: 6px 8px; text-align: left; vertical-align: top; }
-        th { background: #f4f4f7; font-weight: 600; }
-        code { font-family: ui-monospace, Menlo, monospace; background: #f1f1f5; padding: 1.5px 5px; border-radius: 5px; }
-        pre { background: #0e0e12; color: #f2f2f5; padding: 12px 14px; border-radius: 10px; overflow: auto; }
-        pre code { background: none; padding: 0; color: inherit; }
-        blockquote { margin: 0.7em 0; padding: 0.15em 0.9em; border-left: 3px solid #ddddE6; color: #5c5c66; }
-        a { color: #6b4eff; text-decoration: none; }
-        a:hover { text-decoration: underline; }
-        hr { border: none; border-top: 1px solid #e8e8ee; margin: 1em 0; }
+        \(css)
         </style>
         <script>\(js)</script>
         </head>
@@ -12073,6 +12152,92 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         </body>
         </html>
         """
+    }
+
+    /// The default light document look.
+    private static let markdownClassicCSS = """
+    :root { color-scheme: light; }
+    html, body { margin: 0; padding: 0; background: #fbfbfd; color: #18181b; }
+    body { font: 13.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
+    #content { padding: 16px 18px 20px; }
+    h1, h2, h3, h4 { margin: 0.8em 0 0.4em; line-height: 1.25; color: #101014; letter-spacing: -0.01em; }
+    h1 { font-size: 1.5em; }
+    h2 { font-size: 1.28em; }
+    h3 { font-size: 1.12em; }
+    p { margin: 0.55em 0; line-height: 1.55; }
+    ul, ol { margin: 0.55em 0; padding-left: 1.5em; }
+    li { margin: 0.18em 0; line-height: 1.5; }
+    table { border-collapse: collapse; width: 100%; margin: 0.7em 0; font-size: 12.5px; }
+    th, td { border: 1px solid #e4e4ea; padding: 6px 8px; text-align: left; vertical-align: top; }
+    th { background: #f4f4f7; font-weight: 600; }
+    code { font-family: ui-monospace, Menlo, monospace; background: #f1f1f5; padding: 1.5px 5px; border-radius: 5px; }
+    pre { background: #0e0e12; color: #f2f2f5; padding: 12px 14px; border-radius: 10px; overflow: auto; }
+    pre code { background: none; padding: 0; color: inherit; }
+    blockquote { margin: 0.7em 0; padding: 0.15em 0.9em; border-left: 3px solid #ddddE6; color: #5c5c66; }
+    a { color: #6b4eff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    hr { border: none; border-top: 1px solid #e8e8ee; margin: 1em 0; }
+    """
+
+    /// Terminal-style answer: dark, monospace, soft multi-colour (pi TUI feel). Kept in
+    /// one block so the palette is easy to tune.
+    private static let markdownTerminalCSS = """
+    :root { color-scheme: dark; }
+    html, body { margin: 0; padding: 0; background: #0f1115; color: #cdd3de; }
+    body { font: 12.5px ui-monospace, "SF Mono", Menlo, monospace; }
+    #content { padding: 14px 18px 18px; }
+    ::selection { background: #26344a; color: #eaf0fa; }
+    h1, h2, h3, h4 { margin: 0.75em 0 0.3em; line-height: 1.3; font-weight: 600; letter-spacing: 0; }
+    h1 { color: #b7dcff; font-size: 1.32em; }
+    h2 { color: #9ecbff; font-size: 1.18em; }
+    h3 { color: #c3a6ff; font-size: 1.06em; }
+    h4 { color: #8fd3c8; font-size: 1em; }
+    h1::before, h2::before { content: "# "; color: #4c7dd9; }
+    h3::before { content: "## "; color: #6d5bd0; }
+    p { margin: 0.5em 0; line-height: 1.6; }
+    strong { color: #ffd48a; font-weight: 600; }
+    em { color: #a9b7cc; font-style: italic; }
+    a { color: #7aa2f7; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    ul, ol { margin: 0.5em 0; padding-left: 1.4em; }
+    li { margin: 0.16em 0; line-height: 1.55; }
+    ul > li::marker { color: #6ea8fe; }
+    ol > li::marker { color: #ffb86c; }
+    code { font-family: inherit; background: #171b23; color: #a6e3a1; padding: 1px 5px; border-radius: 4px; border: 1px solid #232a36; }
+    pre { background: #0b0e13; border: 1px solid #1f2632; border-left: 2px solid #4c7dd9; padding: 10px 12px; border-radius: 6px; overflow: auto; }
+    pre code { background: none; border: none; color: #d7deea; padding: 0; }
+    pre code.language-console, pre code.language-bash, pre code.language-sh { color: #b8c7e0; }
+    pre code.language-json { color: #c7d5f0; }
+    blockquote { margin: 0.6em 0; padding: 0.1em 0.9em; border-left: 2px solid #3a4252; color: #93a1b5; }
+    hr { border: none; border-top: 1px dashed #2a3140; margin: 0.9em 0; }
+    table { border-collapse: collapse; width: 100%; margin: 0.6em 0; font-size: 12px; }
+    th, td { border-bottom: 1px solid #1c2230; padding: 5px 8px; text-align: left; vertical-align: top; }
+    th { color: #9ecbff; font-weight: 600; border-bottom: 1px solid #2a3140; }
+    """
+
+    /// Applies the current style to every response view. `didFinish` re-renders each
+    /// tab's text, so switching is a reload rather than a re-render in JS.
+    private func applyResponseStyle() {
+        let html = Self.markdownHTML(style: responseStyle)
+        responseWebView.loadHTMLString(html, baseURL: nil)
+        for tab in rpcTabs {
+            tab.webView.loadHTMLString(html, baseURL: nil)
+        }
+        for runtime in profileRuntime.values {
+            for tab in runtime.tabs {
+                tab.webView.loadHTMLString(html, baseURL: nil)
+            }
+        }
+    }
+
+    @objc private func responseStyleSelected(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let style = ResponseStyle(rawValue: raw) else { return }
+        uiStore.set("response_style", to: style.rawValue)
+        debugLog("response style=\(style.rawValue)")
+        flashStatus(style == .terminal ? "RESPONSE: TERMINAL" : "RESPONSE: CLASSIC", tone: .ok)
+        applyResponseStyle()
+        updateStatusItem()
     }
 
     private func renderMarkdown(in webView: WKWebView, text: String) {
