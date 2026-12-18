@@ -12116,6 +12116,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let js = overlayResourceURL("markdown-it.min.js")
             .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
         let css = style == .terminal ? markdownTerminalCSS : markdownClassicCSS
+        // Terminal style draws markdown tables as Unicode boxes, the way the pi TUI does;
+        // classic keeps the HTML table.
+        let boxTables = style == .terminal ? "true" : "false"
 
         return """
         <!doctype html>
@@ -12133,6 +12136,184 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         const md = window.markdownit
           ? window.markdownit({ html: false, linkify: true, typographer: true, breaks: true })
           : null;
+        const boxTables = \(boxTables);
+
+        // Plain text of a cell's inline tokens: styling is dropped so the box columns
+        // line up regardless of the font's inline-code metrics.
+        function cellText(tokens) {
+          let out = "";
+          for (const t of tokens || []) {
+            if (t.type === "text" || t.type === "code_inline") out += t.content;
+            else if (t.type === "softbreak" || t.type === "hardbreak") out += " ";
+            else if (t.children) out += cellText(t.children);
+          }
+          return out;
+        }
+        function charWidth(cp) {
+          if (cp === 0) return 0;
+          if (cp < 32) return 0;
+          if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf)
+              || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff)
+              || (cp >= 0xfe30 && cp <= 0xfe4f) || (cp >= 0xff00 && cp <= 0xff60)
+              || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1faff)) {
+            return 2;
+          }
+          return 1;
+        }
+        function displayWidth(s) {
+          let w = 0;
+          for (const ch of s) w += charWidth(ch.codePointAt(0));
+          return w;
+        }
+        function padCell(s, width) {
+          return s + " ".repeat(Math.max(0, width - displayWidth(s)));
+        }
+        function wrapCell(text, width) {
+          if (displayWidth(text) <= width) return [text];
+          const words = text.split(/\\s+/).filter(Boolean);
+          const lines = [];
+          let line = "";
+          for (const word of words) {
+            const candidate = line ? line + " " + word : word;
+            if (displayWidth(candidate) <= width) { line = candidate; continue; }
+            if (line) lines.push(line);
+            let rest = word;
+            while (displayWidth(rest) > width) {
+              let cut = "", used = 0;
+              for (const ch of rest) {
+                const cw = charWidth(ch.codePointAt(0));
+                if (used + cw > width) break;
+                cut += ch; used += cw;
+              }
+              if (!cut) break;
+              lines.push(cut);
+              rest = rest.slice(cut.length);
+            }
+            line = rest;
+          }
+          if (line) lines.push(line);
+          return lines.length ? lines : [""];
+        }
+        function escapeHTML(s) {
+          return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        }
+        function boxTableHTML(tokens) {
+          let header = [], rows = [], row = null, inHead = false;
+          for (const t of tokens) {
+            if (t.type === "thead_open") inHead = true;
+            else if (t.type === "thead_close") inHead = false;
+            else if (t.type === "tr_open") row = [];
+            else if (t.type === "tr_close") {
+              if (inHead) header = row || [];
+              else if (row) rows.push(row);
+              row = null;
+            } else if (t.type === "inline" && row) row.push(cellText(t.children));
+          }
+          const cols = Math.max(header.length, ...rows.map((r) => r.length), 0);
+          if (!cols) return "";
+          const fit = (r) => Array.from({ length: cols }, (_, i) => r[i] ?? "");
+          header = fit(header);
+          rows = rows.map(fit);
+
+          let widths = new Array(cols).fill(1);
+          for (const cell of [...header, ...rows.flat()]) {
+            const i = header.indexOf(cell);
+            void i;
+          }
+          for (let i = 0; i < cols; i++) {
+            widths[i] = displayWidth(header[i]);
+            for (const r of rows) widths[i] = Math.max(widths[i], displayWidth(r[i]));
+          }
+
+          // Shrink wide tables to the panel: borders take 3*cols + 1 characters, the
+          // rest is shared between the columns (min 6 each).
+          const available = Math.max(20, window.innerWidth - 36) - (3 * cols + 1);
+          const natural = widths.reduce((a, b) => a + b, 0);
+          if (natural > available) {
+            const minW = Math.min(6, Math.floor(available / cols));
+            let budget = Math.max(minW * cols, available);
+            const scale = budget / natural;
+            widths = widths.map((w) => Math.max(minW, Math.floor(w * scale)));
+            let total = widths.reduce((a, b) => a + b, 0);
+            while (total > budget) {
+              const i = widths.indexOf(Math.max(...widths));
+              if (widths[i] <= minW) break;
+              widths[i]--; total--;
+            }
+            while (total < budget) {
+              const i = widths.indexOf(Math.min(...widths));
+              if (i < 0 || widths[i] >= Math.max(...widths) + 6) break;
+              widths[i]++; total++;
+            }
+          }
+
+          const line = (left, mid, right, fill) =>
+            '<span class="br">' + left + widths.map((w) => fill.repeat(w + 2)).join(mid) + right + '</span>';
+
+          const bodyRows = (cells) => {
+            const wrapped = cells.map((c, i) => wrapCell(c, widths[i]));
+            const height = Math.max(...wrapped.map((w) => w.length));
+            const out = [];
+            for (let li = 0; li < height; li++) {
+              let rowText = '<span class="br">│</span>';
+              for (let ci = 0; ci < cols; ci++) {
+                rowText += " " + padCell(wrapped[ci][li] ?? "", widths[ci])
+                  + ' <span class="br">│</span>';
+              }
+              out.push(rowText);
+            }
+            return out;
+          };
+          const headerRows = (cells) => {
+            const wrapped = cells.map((c, i) => wrapCell(c, widths[i]));
+            const height = Math.max(...wrapped.map((w) => w.length));
+            const out = [];
+            for (let li = 0; li < height; li++) {
+              let rowText = "";
+              for (let ci = 0; ci < cols; ci++) {
+                rowText += '<span class="br">│</span><span class="hd"> '
+                  + escapeHTML(padCell(wrapped[ci][li] ?? "", widths[ci])) + " </span>";
+              }
+              rowText += '<span class="br">│</span>';
+              out.push(rowText);
+            }
+            return out;
+          };
+
+          const lines = [line("┌", "┬", "┐", "─")];
+          lines.push(...headerRows(header));
+          lines.push(line("├", "┼", "┤", "─"));
+          rows.forEach((r, idx) => {
+            lines.push(...bodyRows(r));
+            if (idx < rows.length - 1) lines.push(line("├", "┼", "┤", "─"));
+          });
+          lines.push(line("└", "┴", "┘", "─"));
+          return '<pre class="table-box">' + lines.join("\\n") + "</pre>";
+        }
+        function renderWithBoxTables(text) {
+          const env = {};
+          const tokens = md.parse(text || "", env);
+          let out = "";
+          for (let i = 0; i < tokens.length; i++) {
+            if (tokens[i].type === "table_open") {
+              let depth = 0;
+              let j = i;
+              const group = [];
+              for (; j < tokens.length; j++) {
+                const t = tokens[j];
+                group.push(t);
+                if (t.type === "table_open") depth++;
+                if (t.type === "table_close") { depth--; if (!depth) break; }
+              }
+              out += boxTableHTML(group);
+              i = j;
+            } else {
+              out += md.renderer.render([tokens[i]], md.options, env);
+            }
+          }
+          return out;
+        }
+
         window.renderMarkdown = function(text) {
           const content = document.getElementById('content');
           const scroller = document.scrollingElement || document.documentElement;
@@ -12142,7 +12323,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
           const atBottom = window.innerHeight + window.scrollY >= scroller.scrollHeight - 32;
           const previous = window.scrollY;
           if (md) {
-            content.innerHTML = md.render(text || '');
+            content.innerHTML = boxTables
+              ? renderWithBoxTables(text || '')
+              : md.render(text || '');
           } else {
             content.textContent = text || '';
           }
@@ -12210,6 +12393,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     pre code.language-json { color: #c7d5f0; }
     blockquote { margin: 0.6em 0; padding: 0.1em 0.9em; border-left: 2px solid #3a4252; color: #93a1b5; }
     hr { border: none; border-top: 1px dashed #2a3140; margin: 0.9em 0; }
+    pre.table-box { background: transparent; border: none; padding: 0; margin: 0.6em 0; overflow-x: auto; color: #cdd3de; border-radius: 0; }
+    pre.table-box .br { color: #4c7dd9; }
+    pre.table-box .hd { color: #ffd48a; font-weight: 600; }
     table { border-collapse: collapse; width: 100%; margin: 0.6em 0; font-size: 12px; }
     th, td { border-bottom: 1px solid #1c2230; padding: 5px 8px; text-align: left; vertical-align: top; }
     th { color: #9ecbff; font-weight: 600; border-bottom: 1px solid #2a3140; }

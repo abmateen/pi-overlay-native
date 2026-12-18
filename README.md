@@ -1117,7 +1117,9 @@ The answer panel renders markdown in one of two styles. `Classic` (default) is t
 light document look described above; `Terminal` is a dark, monospace, multi-colour look
 modelled on the pi TUI's answers — soft blue headings with a `#` prefix, amber bold,
 green inline code chips, blue bullets and orange numbers, console blocks with a tinted
-left border, dashed rules, blue table headers.
+left border, dashed rules, and markdown tables drawn as Unicode boxes the way the pi TUI
+draws them (`┌─┬─┐` borders in blue, headers in amber) instead of as an HTML table —
+wide cells wrap to the panel width and shrink to fit. Classic keeps the HTML table.
 
 Pick it in the menu-bar menu under **Response Style**, which is saved to
 `~/.config/pi-overlay/ui.conf`:
