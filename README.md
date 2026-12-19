@@ -22,7 +22,7 @@ bottom edge shows the context window usage and the output token rate (see
 ```text
 [👤 daily ▾] [ ✓ pi-overlay-native × ] [ ● /tmp × ] [ ✓ api-server × ]  ＋      >_  ▤  👁  ▯  ⌄  ×
 READY  │  [📁 pi-overlay-native ▾]  [DeepSeek V4.1 ▾]  [🧠 high ▾]  [pi 42165]
-💬 Sessions  [fix markdown tables · Oct 24                    ▾]  ＋
+💬 Sessions  [fix markdown tables · Oct 24                    ▾]  ＋  ⟳
 ┌────────────────────────────────────────────────────────────────────────┐
 │ type…                                                                  │
 │  🎤  🖼  📎                                              ⌘ ↵ Send   ✓ Done │
@@ -30,7 +30,7 @@ READY  │  [📁 pi-overlay-native ▾]  [DeepSeek V4.1 ▾]  [🧠 high ▾]  
  ▸ Response  │  [Latest answer ▾]  💡                           ⧉   ⤓   ⤢
  ▤ answer panel…
 ──────────────────────────────────────────────────────────────────────────
-▮▮░░░░░  60.1k / 200k   ↓57.9k                   ≈ 14.2 tok/s
+▮▮░░░░░  60.1k / 200k   ↓57.9k          ⚡1.2s   ≈ 14.2 tok/s
 ```
 
 In tty mode the label row shows the target terminal and window title instead of
@@ -82,10 +82,17 @@ move it.
   provider since launch appears after that, not before. The button spins while
   the restart runs, and is refused while a turn or a compaction is in flight.
 - `pi 42165` is the live RPC child PID for the active tab.
+- The menu-bar icon is just the π badge — no text next to it. The first-response
+  clock lives in the window footer (see below); hovering the icon and the per-tab rows
+  in its menu still report it, which is where parallel tabs can be compared.
 - The **Sessions** row is a dropdown listing the saved conversations for the
   active tab's directory, newest first. Entries show the session name (or the
-  first user message) plus a timestamp; the current session is checked. Pick one
-  to resume it in the active tab.
+  first user message when the session has none) plus a timestamp; the current
+  session is checked. Pick one to resume it in the active tab — pi loads it in the
+  running child, so this is a `switch_session` RPC call, not a restart. The name is
+  read from the whole session file, so a session renamed halfway through a long
+  conversation still shows its name rather than falling back to the first prompt. **⟳** next to it appears only for IM profiles and
+  syncs threads from the bound channel.
 - The Chrome-style tab strip at the top shows one tab per independent pi RPC
   session. `●` means processing (red), `✓` done (green), `!` exited. **×** closes
   a tab and **＋** opens a new one.
@@ -103,10 +110,26 @@ move it.
   counts plus each profile's tabs; pick a profile or tab to switch to it and
   show the overlay. Its **Show Overlay** item also brings back a hidden window,
   and it is installed in every mode so hiding is never a one-way trip.
+  **Restart Overlay** relaunches the overlay window; tabs and sessions come back
+  from `profiles.conf`. It is refused while a turn or compaction is running.
 - The terminal window title is shown next to the TTY.
 - The large text area is a real text box: the caret, arrow keys, selection, mouse placement, undo, cut/copy/paste and word wrap are the native macOS ones.
 - The bottom-right status shows **Processing** while the agent is running and **Done** in green when it settles.
-- A collapsible **Response** section under the textbox renders the final assistant text as GitHub-flavored Markdown, including headings, tables, lists, code blocks, and emphasis. Thinking/reasoning is hidden by default (use the 💡 toggle). Provider errors, request timeouts and failed prompt commands are shown here too (as a **Request failed** block with the provider message) and in the prompt history; automatic retries show a **Request failed — retrying n/m** notice instead of leaving the panel blank. The rendered answer is selectable; Ctrl+C or Cmd+C copies the selection, or the whole response when nothing is selected. The **💡 thinking** toggle next to the prompt-history dropdown shows the model's visible reasoning: while a turn is generating it streams live under **Thinking**, followed by the partial answer under **Response**, and the finished turn keeps both.
+- A collapsible **Response** section under the textbox renders the final assistant text as GitHub-flavored Markdown, including headings, tables, lists, code blocks, and emphasis. Thinking/reasoning is hidden by default (use the 💡 toggle). Provider errors, request timeouts and failed prompt commands are shown here too (as a **Request failed** block with the provider message) and in the prompt history; automatic retries show a **Request failed — retrying n/m** notice instead of leaving the panel blank. The rendered answer is selectable; Ctrl+C or Cmd+C copies the selection, or the whole response when nothing is selected. The **💡 thinking** toggle next to the prompt-history dropdown shows the model's visible reasoning: while a turn is generating it streams live under **Thinking**, followed by the partial answer under **Response**, and the finished turn keeps both. The Thinking section is a **transcript of the whole turn**, like the TUI: every reasoning block and every tool call in the order they happened, and it stays after the turn finishes (the next prompt starts a new one). A tool call renders as its own block — the command, the tail of its output, and how long it took:
+
+````text
+Proxy died at 13:13:52 and restarted at 13:22:10 — an exact match. Checking the journal:
+
+**⚙ bash · 2.2s**
+
+```console
+$ ssh -o BatchMode=yes p1965-stg-master 'sudo -n journalctl … | head -40'
+Dec 12 13:21:35 master-1-1 sshd[1084297]: Accepted publickey for francis …
+… (76 earlier lines)
+```
+````
+
+Long output keeps its last 12 lines / 1400 characters and says how many earlier lines were dropped, failures are marked `· failed`, and a call still in flight reads `· running` (the status pill also shows `RUNNING BASH · 12s`, with the seconds ticking there). The elapsed time is deliberately kept out of the panel: it is markdown that would have to be re-rendered every second, which resets the panel's scroll position and any text selection. The panel follows the stream only while you are scrolled to the bottom. The call is cleared when its `tool_execution_end` arrives, or when the turn ends. The **Thinking** section only exists when the model actually returns reasoning — a model that streams none (many llama.cpp setups never send `reasoning_content`, and a discovered model can report `reasoning: false` to pi even when it thinks) shows just the answer, with `_Waiting for the model…_` while the first token is still on its way, instead of a section that sits on "Waiting for reasoning…".
 - A **prompt history** dropdown beside the Response toggle lists the session's previous user prompts (newest first). Pick one to show the answer that followed it; **Latest answer** returns to the most recent turn. The list refreshes after each turn and when a session is loaded or switched. With no selection, the panel always shows the latest answer.
 
 ## Controls
@@ -128,9 +151,20 @@ move it.
 | **Sessions dropdown** | Resume a saved session from this folder in the active tab |
 | **Connect to Remote Host…** | Folder dropdown → run `pi --mode rpc` on another machine over SSH (see [Remote sessions](#remote-sessions-ssh)) |
 | **＋ next to Sessions** | Start a new conversation in the active tab (like `/new`) |
+| **⟳ next to ＋** | IM profiles only: take the 5 newest channel conversations that have no session and give each an empty one; press again for the next 5 (see [Messages become sessions](#messages-become-sessions)) |
+| **🪄 next to ⟳** | IM profiles only: **Auto investigate**. On, every incoming channel message is investigated in that chat's tab; when the turn settles a sheet offers the drafted `REPLY:` line for editing and sending. Nothing is posted without that confirmation |
 | **Prompt history dropdown** | Show the answer for a previous user prompt, or **Latest answer** |
-| **Profile dropdown** | Switch, create, rename, or delete profiles; each profile owns its tab set |
-| **Menu-bar icon** | Pending/completed status across profiles; **Show Overlay**, open a profile/tab, or quit |
+| **Profile dropdown** | Switch, create, rename, or delete profiles; each profile owns its tab set, and the menu lists local workspaces and chat (IM) profiles in two sections |
+| **New IM Profile…** | Create a tab-owning profile that also carries a Lark CLI path, a signed-in account, and the event command its streamer runs |
+| **IM profile (💬)** | A normal profile with an attached chat account, listed under **Chat profiles**; switching it swaps tabs like any other profile and starts its event stream on first selection. The button reads `💬 name` |
+| **New group chats become tabs** | Checkbox in **New IM Profile…**: also subscribe to `im.chat.member.bot.added_v1`, so a group the bot joins gets a folder and a tab |
+| **✉ badge** | Unread chat messages received while a profile's stream is running; the menu-bar profile list and the profile button tooltip show the count and the newest line |
+| **Copy Newest Chat Message** | Profile menu, when messages are waiting: put the newest one on the clipboard. Nothing is inserted into the prompt box by itself |
+| **Clear Chat Messages (n)** | Profile menu: drop the queued chat messages for the active profile |
+| **Footer clock** | `⏳3s` while the active tab waits for its first visible output, then `🧠1.2s` (first reasoning token, shown with 💡 on) or `⚡3.6s` (first answer token, shown with 💡 off), left of the tok/s number |
+| **Response Style** | Menu-bar menu: `Classic (light)` or `Terminal (dark, mono)` answer rendering, saved to `ui.conf` |
+| **Footer Lark pill** | IM profiles only: `● Lark 2/2 · 27 ev [Stop]` — channel event-stream state and a Start/Stop button for this profile's subscriptions (`lark-cli event consume`) |
+| **Menu-bar icon** | Pending/completed status across profiles (icon only; the timing stays in the footer, though the tooltip and tab rows report it). **Send Test Notification** (check that banners arrive), **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
 | **Tab strip** | Switch between independent RPC sessions; **＋** opens a new tab |
 | **Cmd + V** | Paste at the caret (leading/trailing newlines are trimmed) |
 | **Cmd + C / X / A** | Copy, cut, select all in the pending line |
@@ -163,6 +197,28 @@ The bottom strip shows two numbers for the active tab:
 - **context usage** — the current context estimate over the model's context
   window, e.g. `60.1k / 200k`, with a small meter that turns amber past 70% and
   red past 85%;
+- **channel event stream** (IM profiles only) — `● Lark 2/2 · 27 ev` with a **Stop** /
+  **Start** pill next to it: the profile's `lark-cli event consume` subscriptions, how
+  many of them are running and how many events they have delivered. Stop pauses them
+  (the dot turns orange, the label reads `Lark paused`, and a dead subscription is not
+  retried while paused); Start resumes them. Paused is kept in memory only, so a
+  restart streams again. The pill is left out when the window is too narrow to hold it
+  between the context numbers and the rate.
+- **first-token clock** — left of the rate, with a glyph that says *which* measurement
+  you are looking at:
+  - `⏳3s` — counts up from the moment the prompt was handed to pi until that output
+    arrives;
+  - `🧠1.2s` — the first **reasoning** token. Shown while the 💡 thinking panel is
+    open, because that is the first thing on screen;
+  - `⚡3.6s` — the first **answer** token. Shown with 💡 closed, because until then
+    nothing is visible; a thinking model can reason for a long time first, and timing
+    the reasoning there would report a number much smaller than the wait.
+
+  Toggling 💡 re-reads whichever applies, so the glyph and the number both change. It
+  includes queueing and provider prefill, which is the wait a local llama.cpp model
+  makes obvious. The tooltip lists both times
+  (`first thought 1.2s · first answer token 3.6s`), and falls back to `⚡` when a model
+  never returns reasoning.
 - **token rate** — output tokens per second for the turn that is generating, or
   for the last one while idle. It reads in the accent colour while streaming and
   in the secondary colour once the turn has settled.
@@ -213,7 +269,7 @@ name, and it is hidden in compact mode.
 
 Typing `/` opens a small floating command list above the prompt card. For now
 it contains the discoverable **skills**, the **MCP** command, `/name`, `/reload`,
-and `/compact`:
+`/trust`, and `/compact`:
 
 - `/skill` or `/skill:` lists the available `skill:name` commands; keep typing
   to filter.
@@ -226,6 +282,17 @@ and `/compact`:
 - `/reload` restarts the active tab's pi RPC process, resuming the same session
   file, so extensions, skills, prompt templates, models and configuration are
   re-read. It is refused while a turn is running (`BUSY — CANNOT RELOAD`).
+- `/trust` (and `/untrust`) saves a project-trust decision for the active tab's
+  folder in pi's own store, `~/.pi/agent/trust.json`, and restarts that tab's pi
+  child so the project's `.pi` settings, MCP servers, extensions, skills, prompt
+  templates and system-prompt files are loaded — RPC mode cannot show pi's trust
+  prompt, so without a saved decision those resources are skipped. The decision is
+  keyed by the folder's canonical path — `realpath`, so `/tmp/x` and
+  `/private/tmp/x` are one entry — and pi applies the closest entry found on the
+  folder or one of its parents, so a decision on a parent covers its subfolders.
+  `/untrust` writes `false` and reloads the same way. A busy tab keeps the decision for its next launch
+  (`TRUSTED — APPLIES WHEN PI STARTS`), and remote tabs refuse it — their trust
+  store lives on the other machine.
 - `/compact [instructions]` compacts the active tab's session with the RPC
   `compact` command, the same summary pi writes for auto-compaction. Optional
   text focuses the summary, e.g. `/compact focus on the parser changes`.
@@ -646,8 +713,13 @@ tab's directory:
 The overlay is organised like Chrome profiles: every tab belongs to exactly one
 profile, and each profile keeps its own ordered tab set, pinned sessions, and
 active tab. The **profile dropdown** at the start of the tab strip switches the
-whole tab strip at once; its menu also has **New Profile…**, **Rename Profile…**,
-and **Delete Profile…**.
+whole tab strip at once; its menu lists the profiles in two sections — **Local
+profiles** (workspaces) and **Chat profiles** (IM accounts) — followed by
+**New Profile…**, **New IM Profile…**, **Rename Profile…**, and **Delete
+Profile…**. An empty section is left out, so a workspace-only setup shows no chat
+heading. An IM profile is the same tab-owning profile with optional
+`provider`/`cli`/`user`/`event` keys added (see
+[IM profiles](#im-profiles-lark)).
 
 Profiles are stored in a plain-text file next to the old tab file:
 
@@ -671,6 +743,14 @@ active = daily
 - `active = name` selects the profile restored at launch. If the name is
   missing, the first profile is used.
 - Each `[name]` section owns the tab lines that follow it.
+- Optional `provider = lark`, `cli = …`, `user = …`, `user_id = …`, `app = …`,
+  `app_id = …`, `event = …`, `watch = …`, `root = …`, `sync = …`, `sessions = …`,
+  `bot = …` and `investigate = on` lines mark an IM profile; they come before its tab lines. `event` is
+  the shell command its event streamer runs, `watch` adds event keys (one child each),
+  `root` is the folder a newly joined chat gets a tab in, `sync` is how many
+  conversations one ⟳ press creates (default 5), `sessions` is `messages` (default) or
+  `threads`, and `bot` is the bot's own open id when you want to skip the learned
+  lookup.
 - `*` marks the tab that was active; it is restored as the active tab.
 - The optional tab-separated session file is the conversation the tab was last
   viewing (updated when you pick one in the Sessions row and when pi reports the
@@ -681,6 +761,10 @@ active = daily
   example `* ssh://me@192.168.1.21/srv/app`); the session column is the absolute
   path on that host. Plain paths are local tabs.
 - The file is rewritten whenever a profile's tab set or active tab changes.
+  Before each rewrite the previous version is kept as `profiles.conf.bak`, so a
+  bad write can be recovered by copying that file back.
+- Preview runs (`PI_OVERLAY_PREVIEW=…`) render a PNG and use a scratch file in
+  the temp directory; they never read or write your profiles.
 - Directories that do not exist right now (unmounted volume, deleted project)
   are skipped at launch but kept in the profile so they come back.
 - Symlinks are written through, so you can point `profiles.conf` at a dotfiles
@@ -695,6 +779,360 @@ active = daily
   others start lazily when selected, so restoring ten tabs does not start ten
   pi processes.
 
+### IM profiles (Lark)
+
+An IM profile is a normal profile that also carries a chat-account
+configuration. It owns tabs exactly like a workspace profile: selecting it
+switches the tab strip, and it keeps its own directories, pinned sessions and
+active tab. The profile menu lists local workspaces and chat accounts in two
+sections (**Local profiles** / **Chat profiles**), and an IM profile's button
+reads `💬 name`; its tooltip shows the CLI and account.
+
+**New IM Profile…** in the profile menu asks for:
+
+- **Provider** — Lark (more providers will be added here).
+- **CLI path** — the chat CLI executable, pre-filled from `PI_OVERLAY_LARK_CLI`,
+  then `PATH`, then the usual Homebrew locations (normally `lark-cli`).
+  **Browse…** picks an executable directly.
+- **User profile** — an account already signed in to the CLI. The Lark scanner
+  reads `~/.lark-cli/config.json` (also `~/.config/lark-cli/config.json` and
+  `~/.config/lark/config.json`; override with `PI_OVERLAY_LARK_CONFIG`),
+  flattens each app's `users` array, and offers `user · app · open id`. You can
+  type a different user name or open id.
+- **Event command** — the shell command whose stdout is the event stream. It is
+  pre-filled with the provider default and stays editable, so what runs is
+  visible in `profiles.conf` instead of being derived silently. For Lark the
+  default is `lark-cli event consume im.message.receive_v1 --as bot --profile <app>`.
+- **New group chats become tabs** — checked by default; it is the second
+  subscription (`im.chat.member.bot.added_v1`) that turns a group the bot joins
+  into a tab. See [New group chats become tabs](#new-group-chats-become-tabs).
+- **Profile name** — the label shown in the menu; suggested from the selected
+  app and user and editable.
+
+The new profile opens immediately with a blank tab, just like **New Profile…**.
+It is stored in the same `profiles.conf`; the IM keys come before the profile's
+tab lines:
+
+```text
+active = glintsiq
+
+[glintsiq]
+* /Users/me/code/project
+
+[Lark · jr · Abdul Mateen]
+provider = lark
+cli = /opt/homebrew/bin/lark-cli
+user = Abdul Mateen
+user_id = ou_9c918415b28295dbb9fe6bf12a098722
+app = jr
+app_id = cli_aa0cc4d0a539deef
+event = lark-cli event consume im.message.receive_v1 --as bot --profile jr
+watch = im.chat.member.bot.added_v1
+root = /Users/me/code/lark-work
+
+* /Users/me/code/lark-work
+  /Users/me/code/lark-tools
+  /Users/me/code/lark-work/Team - Alpha
+```
+
+The CLI/account keys are optional; profiles without them remain ordinary
+workspace profiles. **Rename Profile…** and **Delete Profile…** behave the
+same for both kinds.
+
+#### The event stream (the watchdog)
+
+Selecting an IM profile for the first time starts its **event command**; the
+profile opened at launch counts as selected, so its stream starts then too.
+That stream is the watchdog: it is read continuously, not polled and not asked
+for a batch. Each child's stdout pipe is drained by a `readabilityHandler` as
+bytes arrive, the bytes are split into NDJSON lines on a background queue, and
+each JSON object is handed to the main queue for the UI. There is no timer and
+no request/response step — an event sits in the pipe until the handler runs.
+
+The command runs under `zsh -lc`, so a login-shell `PATH` finds the CLI, and two
+kinds of extra input are available to it:
+
+- **stdin** — closed when the overlay stops the stream, which is how a consumer
+  loop is told to exit.
+- **environment** — `PI_OVERLAY_IM_PROFILE`, `_PROVIDER`, `_USER`, `_USER_ID`,
+  `_APP`, `_APP_ID` and `_CLI` describe the profile, so one script can serve
+  several accounts.
+
+stdout is read as newline-delimited JSON, one object per line. Lines that are
+not JSON (`lark-cli` prints ready/exit markers on the same pipe) are kept as
+the last status line instead of being dropped; a line on stderr is kept as the
+failure reason, so the tooltip says `Stream: exited 2 — resolved identity "user"
+… only supports: bot` instead of just `exited 2`.
+
+`lark-cli event consume` subscribes to exactly one EventKey, so a profile can run
+**several children**, one per key. The `watch` key lists the extra keys (comma
+or space separated); it defaults to `im.chat.member.bot.added_v1` and
+`watch = none` disables them. Derived commands pass `--as bot`, because every IM
+key is bot-scoped and `lark-cli` otherwise picks the signed-in user identity and
+refuses to start:
+
+```text
+event = lark-cli event consume im.message.receive_v1 --as bot --profile jr
+watch = im.chat.member.bot.added_v1
+```
+
+A key that the `event` command already consumes is not subscribed twice.
+
+A stream is started **once per profile** and then kept: each child is a
+subscriber (`event consume` holds a subscription on the local event-bus daemon),
+so a second copy would deliver every message twice. In particular:
+
+- Switching to another profile does **not** stop the stream; a parked profile
+  keeps receiving messages, which is what makes the unread badge useful.
+- Selecting the profile again while the child is alive is a no-op.
+- A child that exits on its own is restarted automatically with backoff (15 s, 45 s,
+  120 s, then it gives up and says so in the log). `lark-cli event consume` exits when
+  its subscribe call fails — a 429 on the token endpoint is enough — and without this
+  the dead subscription stayed dead until the profile was re-selected: the
+  `im.chat.member.bot.added_v1` child was once dead for half a day that way. A working
+  stream (one event) resets the backoff; an explicit stop (delete profile, quit, rename)
+  is never retried. Selecting the profile again still restarts dead children too.
+- **Delete Profile…** and quitting the app stop it (stdin is closed, which
+  `lark-cli` honours, with SIGTERM as the fallback). If the overlay crashes, the
+  pipe closes on its own and the consumers exit the same way.
+- A rename keeps the children running; only their tooltip/log label is re-keyed,
+  since restarting would briefly run two subscribers.
+
+Incoming messages are never sent to pi and **never typed into the prompt box** —
+a chat message must not look like something you wrote, and it must not be able
+to hijack a draft or a running turn. Instead:
+
+- the message queues per profile (newest 20 kept, a busy group is trimmed with a
+  log line). The queue length shows as **✉ n** in the menu-bar profile list and
+  in the profile button tooltip, which also shows the newest line, and the
+  status pill flashes `IM MESSAGE · 2`.
+- the only way a message reaches the prompt is by hand: **Copy Newest Chat
+  Message** in the profile menu puts it on the clipboard, so a normal **Cmd + V**
+  pastes it. **Clear Chat Messages (n)** drops the queue.
+- messages whose `sender_id` is the profile's own `user_id` are dropped, so a
+  reply is not fed back to pi as a new prompt.
+
+A record with `text`, `message`, `content` or `body` supplies the message body,
+and `sender_id` or `sender` supplies the author, so Lark's own
+`im.message.receive_v1` records work as-is and a hand-written bridge can send
+`{"event":"message","text":"…"}`. Events without a body still update the
+stream's event count, which is what proves the pipe is alive.
+
+#### New group chats become tabs
+
+The `im.chat.member.bot.added_v1` subscription is handled as a watchdog rule:
+being added to a chat creates a **tab** for it in that profile, so a new group is
+reachable without editing `profiles.conf` by hand.
+
+- A tab is a working directory, so the chat gets a folder: `<root>/<group name>`.
+  `<root>` is the profile's `root` key when set, otherwise the folder of the
+  profile's first tab (so groups land next to the rest of that profile), otherwise
+  `~/<Provider> chats`. Set `root = ~/Work/Glints/Lark` to pin it.
+- The group name is sanitised into a folder name: `/`, `\` and `:` become ` - `,
+  the rest is kept (`Team / Alpha` → `Team - Alpha`), and a chat without a usable
+  name falls back to `chat-<last 6 of the chat id>`.
+- Not every `bot.added` event carries the chat's name — some have only `chat_id`. The
+  name is then resolved with `im chats get` before the folder and tab are made, and a
+  chat id is never used as a folder name.
+- A chat first seen through a **message** has no name yet, so it is mapped to the
+  profile's own folder. When its name becomes known (a `bot.added` event, or the repair
+  pass at stream start that reads `+chat-list`) it is **upgraded** to `<root>/<name>`:
+  the folder is created and the tab added, instead of reporting "tab exists" at the
+  root. This is what made adding the bot to *Site Reliability Engineering* look like
+  nothing happened.
+- The tab is **added, not activated**: whatever you are working on keeps focus,
+  and pi for the new folder starts lazily when you select it.
+- The same chat never gets a second tab, whether its folder is already open in a
+  parked profile or only present in `profiles.conf`.
+- A chat added while another profile is on screen still gets its tab and its
+  folder: the tab is parked with the profile's runtime and the path is written to
+  `profiles.conf` immediately, so a restart in between does not lose it.
+
+#### Messages become sessions
+
+A chat message opens an empty pi session inside its chat's folder, so it is
+pickable in the **Sessions** row immediately — before anyone writes anything in
+it. Nothing is sent to pi: the session is created on disk with a name and no
+messages, and the message itself still lands in the unread queue as usual.
+
+- What counts as a conversation is the profile's `sessions` key. **`messages`** (the
+  default) makes every top-level message its own conversation — what a monitoring
+  channel needs, since its alerts are standalone cards that never belong to a
+  thread. **`threads`** only gives sessions to messages carrying a `thread_id`; in a
+  group a thread is created by replying, so the announcing event is the reply
+  (`thread_id` plus a `root_id`).
+- A reply **joins** the conversation of the message it answers: the root id is the
+  identity, so one thread never gets several sessions. The mapping records both the
+  thread id and the root id, so either key finds the session later.
+- A message that **@mentions this bot** always gets a session, even with `sessions =
+  threads` and even when it is a plain message: being addressed directly is a request
+  to this account. This includes messages sent from the account's own user, which is
+  what mentioning your own bot looks like — those are still kept out of the unread
+  inbox (no echo of our own text), but they do open the session.
+- Mention detection matches *this profile's* bot only: an `@iq` mention needs an `iq`
+  IM profile with its own stream, since the open id belongs to that app.
+- A mention in a conversation that **already has a session** — a reply inside a thread
+  that was opened earlier — brings that session to the front instead of creating a
+  second one: the tab for that chat is activated and, if it was showing another
+  session, switched to it through `switch_session` (or a restart when the child is not
+  running). Never mid-turn: then it only flashes `MENTION · BUSY`.
+
+#### Auto investigate
+
+The 🪄 toggle at the end of the Sessions row (**Auto investigate**, `investigate = on`
+in `profiles.conf`, off by default) turns every incoming channel message into a turn in
+that chat's tab:
+
+1. the message is queued for the unread badge as usual, and the chat's tab and session
+   are created if they do not exist yet (starting that tab's `pi` child in the
+   background when it has none);
+2. the session is asked to investigate — what the message means, what is wrong, what to
+   do — and to end with a single `REPLY:` line holding a short, channel-ready answer;
+3. when the turn settles, a sheet shows that `REPLY:` line in an editable box with
+   **Send to Lark** and **Discard**. Nothing is posted until Send, and it is posted as a
+   reply to the message that triggered it (`+messages-reply`, in the thread when the
+   message came from one).
+
+Safeguards: messages sent by **this bot** are never investigated, so its own replies
+cannot loop; a turn that fails shows no sheet (the failure text is never offered as a
+channel message); and everything is logged as `im auto investigate …` /
+`im auto investigate ready … reply=…` / `im auto investigate send …`. Its metadata records `via = mention`. Detection compares
+  `mentions[].id` with the bot's own open id, which is learned once per profile from
+  the chat's bot list (`+chat-members-list --member-types bot` reports `app_id` beside
+  `member_id`) and cached in `im-chats.json` under `bots`; `bot = ou_…` in
+  `profiles.conf` overrides it. Until that one lookup has run (it starts with the
+  event stream) a mention cannot be recognised, so the session is missed — with
+  `sessions = messages` the message still gets one.
+- On a reply the root message is fetched once (`+messages-mget`) so the session is
+  named after what it is about instead of its first "ack"; if that lookup fails the
+  reply's own text is used. A top-level message is named after itself.
+- The session file is exactly what pi writes for an untouched session: a
+  `version 3` header plus one `session_info` entry holding the name
+  (see pi's `docs/session-format.md`), in
+  `~/.pi/agent/sessions/--<folder>--/<timestamp>_<id>.jsonl`. `pi --mode rpc
+  --session <file>` opens it and reports `messageCount: 0` with that name.
+- Name: what the first message says, cleaned for a label — mentions (`@_user_1`,
+  `@Name`) are dropped, rich-message markup becomes `[file]`/`[image]` (or the
+  file's own name when it has one), HTML and entities are stripped, whitespace is
+  collapsed, and the result is cut to 60 characters at a word boundary. A thread
+  with nothing usable is named `Thread <last 6 of the thread id>`.
+- The chat is resolved through the persisted map below, so a thread in a chat that
+  was discovered by `bot_added` earlier — even in a previous run — lands in that
+  chat's folder. An unknown chat without a name shares the profile's own folder
+  (the folder of its first tab).
+- Redelivered events and repeated thread starts reuse the recorded session; a chat
+  thread never gets two empty sessions.
+
+The live event stream only sees threads that start while it is running, so the
+Sessions row has a **⟳** button (**Sync threads**) on IM profiles that catches up
+from the channel itself:
+
+- It scans channel history backwards from the newest message
+  (`+chat-messages-list --page-all --page-size 50`, as the bot) and collects each
+  conversation, newest first — every top-level message with `sessions = messages`,
+  only threaded ones with `sessions = threads`. A conversation without a session
+  gets one (same file, same naming as above); ones that already have theirs are
+  skipped, and deleting a session file makes the next sync recreate it.
+- **One press creates at most 5 sessions**, the newest conversations first, so the
+  session list is not flooded with a channel's whole history (a busy channel reaches
+  back to 2024). `sync = 5` in `profiles.conf` changes the budget (1…200).
+- Pressing ⟳ again continues with the next-newest conversations that have no session
+  yet; it does not re-read what it already created. The status pill says
+  `SYNCED 5 THREADS · OLDER REMAIN` while a channel has more.
+- Every press reads the **newest window first** (3 pages, 150 messages), so threads
+  created since the last press are always picked up; the stored pagination cursor is
+  only used for a second, older window when the newest one did not fill the budget.
+  (Reading only from the cursor meant new threads stopped appearing once one deep
+  press had run.)
+- The channel is the one bound to the active tab's folder. A folder created from a
+  chat name (`<root>/Project 1965`) binds automatically by matching the bot's chat
+  list; otherwise a small menu of the bot's channels appears once, and the pick is
+  saved.
+- It is a burst of rate-limited API calls, so the button disables itself while it
+  runs and retries `429` responses with a backoff. The status pill reports
+  `SYNCED n THREADS`, `SYNCED n THREADS · OLDER REMAIN`, `NO NEW THREADS`,
+  `NO THREADS IN CHANNEL` or `SYNC FAILED`; `/tmp/pi-overlay-native.log` records
+  `pages`, `messages`, `threads`, `created`, `skipped`, `complete` and `more` for
+  every press. Remote folders are refused — the sessions live on the machine that
+  runs pi.
+- `PI_OVERLAY_TEST_SYNC=1` presses it after launch for scripted checks.
+
+Each generated session also remembers **which Lark message it came from**. The ids
+are written in two places, so the trail survives either one being deleted:
+
+- `~/.config/pi-overlay/im-chats.json`, under `sessions` (keyed by session file):
+  `chat_id`, `message_id` (the message that created it), `thread_id`, `root_id`
+  (for a reply), `message_link` when Lark returned an app link, and the title.
+- inside the session file itself, as a `custom` entry pi keeps as metadata and
+  never sends to the model (a mention-triggered session also carries `"via":
+  "mention"`):
+  `{"type":"custom","customType":"pi-overlay.lark","data":{…}}`. `pi --mode rpc
+  --session <file>` still opens the session with `messageCount: 0`.
+
+The Sessions row shows them in its tooltip (`Lark message om_…`, `Thread omt_…`,
+`Chat oc_…`, and the link).
+
+Chats and threads are remembered in `~/.config/pi-overlay/im-chats.json`
+(`PI_OVERLAY_IM_CHATS` overrides the path):
+
+```json
+{ "chats":   { "<profile>": { "<chat_id>": "<folder>" } },
+  "threads": { "<profile>": { "<chat_id>|<thread_id>": "<session file>" } } }
+```
+
+Deleting the file forgets the mappings; folders, tabs and sessions stay on disk.
+Previews use a scratch copy, like `profiles.conf`.
+
+The profile tooltip reports the state — `Stream: running (pid 1234, pid 1235) ·
+12 event(s)`, `Stream: exited 1 — …`, `Stream: 2 subscriber(s), start when the
+profile is selected`. Set `event = none` to turn the streamer off for a profile
+that would otherwise inherit the provider default; the tooltip then reads
+`Stream: disabled`.
+
+The first IM build used a separate `im-profiles.conf`. On the next launch those
+entries are imported into `profiles.conf` as tab-owning IM profiles, and the old
+file is renamed to `im-profiles.conf.migrated`.
+
+### Building without the Lark / IM features
+
+Release builds compile the IM profile features out. The Makefile passes
+`-D IM_DISABLED` to the `universal`, `stage` and `package` targets; the dev `make`
+target keeps them. `make IM=1 universal` builds a distribution **with** them, and
+`PI_OVERLAY_IM=0` turns them off at runtime in a build that has them (useful for
+testing).
+
+With the flag off:
+
+- the profile menu has a single **Profiles** section and no **New IM Profile…**;
+- the Sessions row has no `⟳` sync or `🪄` auto-investigate button, and the footer has
+  no `Lark …` pill — an IM profile behaves like an ordinary workspace profile;
+- no `lark-cli event consume` child is ever started, so nothing subscribes to the chat
+  event bus;
+- the IM keys in `profiles.conf` are still read and written, so opening a profile in a
+  build without the flag neither loses its chat account nor rewrites it.
+
+### Response style
+
+The answer panel renders markdown in one of two styles. `Classic` (default) is the
+light document look described above; `Terminal` is a dark, monospace, multi-colour look
+modelled on the pi TUI's answers — soft blue headings with a `#` prefix, amber bold,
+green inline code chips, blue bullets and orange numbers, console blocks with a tinted
+left border, dashed rules, and markdown tables drawn as Unicode boxes the way the pi TUI
+draws them (`┌─┬─┐` borders in blue, headers in amber) instead of as an HTML table —
+wide cells wrap to the panel width and shrink to fit. Classic keeps the HTML table.
+
+Pick it in the menu-bar menu under **Response Style**, which is saved to
+`~/.config/pi-overlay/ui.conf`:
+
+```text
+response_style = terminal
+```
+
+or set `PI_OVERLAY_RESPONSE_STYLE=terminal` for one run without saving it (the env var
+wins over the file). Switching reloads every open response view, so the current answer
+re-renders in place. Both palettes live in `markdownClassicCSS` / `markdownTerminalCSS`
+in `pi_overlay_native.swift`, so tuning colours is a one-block edit.
+
 ### Limitations
 
 Because RPC is headless, the overlay is the pi UI:
@@ -704,12 +1142,33 @@ Because RPC is headless, the overlay is the pi UI:
   per-tab model dropdown.
 - TUI-only extension features such as custom terminal components are degraded;
   supported dialogs are forwarded by the overlay.
-- Project trust cannot be prompted in RPC mode. Pi uses a saved decision
-  (`~/.pi/agent/trust.json`) or `defaultProjectTrust`; otherwise project
-  `.pi` settings/extensions are skipped. Use a TUI session to run `/trust`, or
-  use `--mode self-tui`.
+- Project trust cannot be *prompted* in RPC mode, so pi falls back to a saved
+  decision (`~/.pi/agent/trust.json`) or `defaultProjectTrust` and otherwise skips
+  project `.pi` settings/extensions. Run `/trust` in the overlay to save that
+  decision for the active folder; it restarts the tab's pi child so the newly
+  allowed resources load.
 - The overlay does not expose every pi CLI flag yet (`--model`, `--approve`,
   etc.). Set defaults in pi's configuration or the login environment.
+
+### Notifications
+
+A finished turn posts `Update is available under the tab` when the window is hidden;
+clicking it brings the overlay back on that tab. Posting goes through
+`PiOverlayNotifier.app`, because macOS refuses `UserNotifications` for a process that
+was not launched as an app bundle (the extension starts the overlay).
+
+Delivery is easy to get wrong silently, so the helper reports what the system said to
+`/tmp/pi_overlay_notifier.status` (`event=post authorized=2 alert=2 sound=2`, then
+`event=posted`), and the overlay reads it back two seconds later: a clean post logs
+`notifier status=posted`, anything else logs the raw line and flashes
+`NOTIFICATION NOT SHOWN` (allowed but dropped — Focus, per-app banner style) or
+`ALLOW NOTIFICATIONS FOR PI-OVERLAY` (never granted). `open`'s exit status is checked
+too, so a helper that never launched is no longer logged as a posted notification.
+
+**Send Test Notification** in the menu-bar menu posts one immediately, which is the
+quickest way to tell a delivery problem from a "the turn finished while I was looking
+at the window" non-event. `open -n ~/Applications/PiOverlayNotifier.app --args --status`
+prints the same state without posting.
 
 ## Self TUI mode (optional)
 

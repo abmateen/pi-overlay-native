@@ -12,6 +12,12 @@ HOST_ARCH := $(shell uname -m)
 SWIFT_FRAMEWORKS := -framework Speech -framework AVFoundation -framework UserNotifications
 PLIST_LINK := -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info.plist
 
+# Feature flag: the distributed builds compile the Lark/IM profile features out
+# (-D IM_DISABLED). `make IM=1 universal` keeps them in a release build; the dev
+# `make` target always has them. `PI_OVERLAY_IM=0` disables them at runtime.
+IM ?= 0
+IM_DEFINE := $(if $(filter 1,$(IM)),,-D IM_DISABLED)
+
 UNIVERSAL_DIR := build/universal
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 DIST_NAME := $(BIN)-$(VERSION)-macos-universal
@@ -117,9 +123,9 @@ run: $(BIN)
 # slice is cross-compiled; both use the same deployment target as Info.plist.
 universal:
 	@mkdir -p $(UNIVERSAL_DIR)
-	$(SWIFTC) -O -target arm64-apple-macos$(DEPLOYMENT_TARGET) -o $(UNIVERSAL_DIR)/$(BIN).arm64 $(SWIFT) \
+	$(SWIFTC) -O $(IM_DEFINE) -target arm64-apple-macos$(DEPLOYMENT_TARGET) -o $(UNIVERSAL_DIR)/$(BIN).arm64 $(SWIFT) \
 		$(SWIFT_FRAMEWORKS) $(PLIST_LINK)
-	$(SWIFTC) -O -target x86_64-apple-macos$(DEPLOYMENT_TARGET) -o $(UNIVERSAL_DIR)/$(BIN).x86_64 $(SWIFT) \
+	$(SWIFTC) -O $(IM_DEFINE) -target x86_64-apple-macos$(DEPLOYMENT_TARGET) -o $(UNIVERSAL_DIR)/$(BIN).x86_64 $(SWIFT) \
 		$(SWIFT_FRAMEWORKS) $(PLIST_LINK)
 	lipo -create $(UNIVERSAL_DIR)/$(BIN).arm64 $(UNIVERSAL_DIR)/$(BIN).x86_64 -output $(UNIVERSAL_DIR)/$(BIN)
 	rm -f $(UNIVERSAL_DIR)/$(BIN).arm64 $(UNIVERSAL_DIR)/$(BIN).x86_64

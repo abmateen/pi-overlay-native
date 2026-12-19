@@ -27,6 +27,11 @@ every number comes from, so check the mode before you write anything.
 | A pi RPC request | methods on `RpcSession` (`requestState()`, `requestModels()`, …) |
 | The reasoning dropdown | `rebuildThinkingMenu()` and `thinkingLevelSelected(_:)`; a tty selection goes through `injectSlashCommand(_:)` |
 | Per-tab state | `RpcTab` fields |
+| IM profiles / Lark accounts | `ImAccount`, `ProfileStore` sections, `LarkProfileScanner`, `ImProfileEditor` |
+| The IM event streamer | `ImEventStreamer` (one `ImEventChild` per event key) + `ImEventPayload` (event shapes); `ensureImStreamer` / `handleImEvent` / `addChatTab` / `enqueueImMessage` in `OverlayController` |
+| A reaction to a chat event | `handleImEvent` dispatch → `addChatTab` / `ensureChatFolder` (group added), `openConversationSession` (message → session, `sessions = messages|threads`) or `enqueueImMessage` (message body) |
+| Chat folder / thread session bookkeeping | `ImChatStore` (`~/.config/pi-overlay/im-chats.json`), `PiSessionStore.createEmptySession` |
+| The ⟳ thread sync button | `syncChatThreads` / `readThreads` / `fetchThreads` in `OverlayController`, one-shot calls through `ImCLI` (temp files, never pipes) |
 | Controller-wide state | `OverlayController` properties |
 | How it is documented | `README.md` (the spec of record — mockup + Controls table) |
 
@@ -41,6 +46,12 @@ Prompt box key handling.
 are touching before changing its behaviour.
 
 ## The two data planes
+
+An IM profile adds a third, one-way stream: its `event` command (Lark's
+`lark-cli event consume`, bot-scoped) writes NDJSON on stdout, which
+`ImEventChild` reads through a `readabilityHandler`. Nothing polls it, and
+nothing is requested from the UI — it starts when the profile is first selected
+and then runs until the profile is deleted or the app quits.
 
 **tty / extension mode** — the overlay is a separate process glued to a terminal.
 It has no session object. Its only inputs are:
@@ -153,6 +164,11 @@ cheapest way to see what actually arrived.
   model/window. Trust the `set_model` reply (it carries the applied model) and
   re-read state from its handler — do not assume the get_state that follows is
   authoritative.
+- **`/trust` writes pi's store, not ours.** `PiTrustStore` edits
+  `~/.pi/agent/trust.json`, whose keys must be `realpath` (Node's `realpathSync`):
+  Foundation's `resolvingSymlinksInPath()` leaves `/tmp` and `/var` alone, so a
+  project under `/tmp` would be keyed differently from pi's and the decision would
+  never apply. `PiPaths.canonical` exists for that.
 - **pi can return nulls.** `contextUsage.tokens` and `percent` are null right after
   compaction, and `contextUsage` is absent when no model is selected. Render `—`
   rather than assuming a number.
@@ -165,6 +181,15 @@ cheapest way to see what actually arrived.
 - `killExisting()` in `extension.ts` pkills by the **legacy** binary name
   (`tty_overlay_native`), so renaming the binary breaks the "kill the old overlay"
   path.
+
+## Feature flag
+
+`FeatureFlags.im` (`pi_overlay_native.swift`) gates the Lark/IM profile features. The
+Makefile passes `-D IM_DISABLED` for `universal`/`stage`/`package` (release builds);
+`make IM=1 universal` keeps them, and `PI_OVERLAY_IM=0` disables at runtime. When it is
+off: no IM menu items, no `⟳`/`🪄` buttons, no footer Lark pill, and no event stream is
+started. IM keys in `profiles.conf` are still parsed and saved — the flag hides the
+features, it does not drop the configuration.
 
 ## Conventions
 
