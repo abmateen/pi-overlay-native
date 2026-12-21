@@ -26,7 +26,9 @@ every number comes from, so check the mode before you write anything.
 | An event from the extension | `handleIPCEvent(_:)` + the `pi.on(...)` handlers in `extension.ts` |
 | A pi RPC request | methods on `RpcSession` (`requestState()`, `requestModels()`, …) |
 | The reasoning dropdown | `rebuildThinkingMenu()` and `thinkingLevelSelected(_:)`; a tty selection goes through `injectSlashCommand(_:)` |
-| Per-tab state | `RpcTab` fields |
+| Per-tab state | `RpcTab` fields (identity, folder, `parallelSessions`, `showThinking`) |
+| Per-session state | `RpcSessionSlot` fields — `RpcTab`'s session properties forward to `activeSlot`; a tab has one slot per session (parallel sessions) |
+| A parallel session's event | `handleRpcEvent` / `handleRpcExit` route by `tab.slot(for: session)` and restore `tab.activeSlot` before any UI update; only the active slot of the active tab paints |
 | IM profiles / Lark accounts | `ImAccount`, `ProfileStore` sections, `LarkProfileScanner`, `ImProfileEditor` |
 | The IM event streamer | `ImEventStreamer` (one `ImEventChild` per event key) + `ImEventPayload` (event shapes); `ensureImStreamer` / `handleImEvent` / `addChatTab` / `enqueueImMessage` in `OverlayController` |
 | A reaction to a chat event | `handleImEvent` dispatch → `addChatTab` / `ensureChatFolder` (group added), `openConversationSession` (message → session, `sessions = messages|threads`) or `enqueueImMessage` (message body) |
@@ -158,6 +160,11 @@ cheapest way to see what actually arrived.
   test harness in the same file cannot call them without changing the access level.
 - **JSON numbers are `NSNumber`.** `value as? Int` fails on `14.2`. Use `intValue()`
   / `doubleValue()` in the controller instead of casting.
+- **A tab can own several pi children.** With Parallel sessions on, `tab.session` is only
+  the *active* session's child; background slots sit in `tab.slots`. Stop them with
+  `tab.stopAllSessions()`, never `tab.session?.stop()` alone. `handleRpcEvent` must not
+  touch controller fields (`responseText`, `statusLabel`, `renderTabResponse`) for a
+  background slot — `isActive` there means active tab *and* active slot.
 - **RPC commands are concurrent, not serial.** `rpc-mode` runs each stdin line
   through `void handleInputLine(...)`, so a `get_state` written right after
   `set_model` can be answered *before* the switch applies and reports the old
