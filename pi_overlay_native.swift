@@ -6060,6 +6060,34 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     private let imChats = ImChatStore()
     /// Display preferences outside profiles (e.g. the response style).
     private let uiStore = UiStore()
+    /// Parallel sessions: every session gets its own `pi --mode rpc` child in its own
+    /// tab, so switching to another session never interrupts a running turn. Off by
+    /// default; `PI_OVERLAY_PARALLEL_SESSIONS=1` (or `0`) overrides the saved setting.
+    private var parallelSessionsEnabled: Bool {
+        if let raw = ProcessInfo.processInfo.environment["PI_OVERLAY_PARALLEL_SESSIONS"]?
+            .lowercased() {
+            if ["1", "on", "true", "yes"].contains(raw) { return true }
+            if ["0", "off", "false", "no"].contains(raw) { return false }
+        }
+        return uiStore.value("parallel_sessions")?.lowercased() == "on"
+    }
+
+    @objc private func toggleParallelSessions() {
+        let next = !parallelSessionsEnabled
+        uiStore.set("parallel_sessions", to: next ? "on" : "off")
+        debugLog("parallel sessions=\(next ? "on" : "off")")
+        flashStatus(
+            next ? "PARALLEL SESSIONS ON" : "PARALLEL SESSIONS OFF",
+            tone: next ? .ok : .warn
+        )
+        rebuildTabBar()
+        updateStatusItem()
+    }
+
+    @objc private func toggleParallelSessionsFromMenu(_ sender: NSMenuItem) {
+        toggleParallelSessions()
+    }
+
     /// Env wins over the stored setting, so a style can be tried without saving it.
     private var responseStyle: ResponseStyle {
         if let raw = ProcessInfo.processInfo.environment["PI_OVERLAY_RESPONSE_STYLE"]?.lowercased(),
@@ -7069,8 +7097,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 url = normalized
             }
             let key = TabLocationCodec.encode(host: location.host, path: url.path)
-            guard !seen.contains(key) else { continue }
-            seen.insert(key)
+            // Parallel sessions put several tabs on one folder, one per session, so the
+            // dedupe key has to include the session column.
+            let dedupeKey = key + "\t" + (entry.session ?? "")
+            guard !seen.contains(dedupeKey) else { continue }
+            seen.insert(dedupeKey)
 
             let tab = makeBlankTab()
             tab.remoteHost = location.host
@@ -9251,6 +9282,18 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         if mode == .selfHost {
             menu.addItem(.separator())
+            let parallelItem = NSMenuItem(
+                title: "Parallel Sessions (one pi per session)",
+                action: #selector(toggleParallelSessions),
+                keyEquivalent: ""
+            )
+            parallelItem.target = self
+            parallelItem.state = parallelSessionsEnabled ? .on : .off
+            parallelItem.toolTip =
+                "Each session runs its own pi process in its own tab: switching sessions "
+                + "no longer stops a running turn"
+            menu.addItem(parallelItem)
+
             let styleItem = NSMenuItem(
                 title: "Response Style",
                 action: nil,
@@ -9392,7 +9435,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
     private func tabStatusTitle(_ tab: RpcTab) -> NSAttributedString {
         let (mark, color) = statusMark(for: tab)
-        let name = tab.displayName
+        let name = tabName(tab)
         let title = NSMutableAttributedString()
         if !mark.isEmpty {
             title.append(NSAttributedString(
@@ -9910,8 +9953,58 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     // MARK: - Tabs
 
     /// Marker shown before the tab name plus the color it should be drawn in.
+    /// Parallel mode: opens a session in its own tab, or activates the tab that already
+    /// shows it. `sessionPath == nil` starts a fresh session (the tab's pi creates it).
+    private func openSessionTab(sessionPath: String?) {
+        guard mode == .selfHost, let current = activeRpcTab, let directory = current.directory else {
+            statusLabel.stringValue = "NO FOLDER"
+            statusLabel.textColor = .systemRed
+            return
+        }
+        let key = current.locationKey
+        if let path = sessionPath,
+           let existing = rpcTabs.first(where: {
+               $0.locationKey == key && $0.sessionFile == path
+           }) {
+            activateRpcTab(existing)
+            focusOverlay()
+            return
+        }
+
+        saveActiveTabState()
+        let tab = makeBlankTab()
+        tab.remoteHost = current.remoteHost
+        tab.directory = directory
+        tab.sessionFile = sessionPath
+        rpcTabs.append(tab)
+        activateRpcTab(tab)
+        startRpcSession(in: tab, directory: directory, resumeLatest: false)
+        debugLog(
+            "parallel session tab dir=\(directory.path) "
+                + "session=\((sessionPath as NSString?)?.lastPathComponent ?? "new")"
+        )
+        focusOverlay()
+    }
+
+    /// Tab name; when several tabs share a folder (parallel sessions) the session name
+    /// or file id is appended so the strip can tell them apart.
+    private func tabName(_ tab: RpcTab) -> String {
+        let base = tab.displayName
+        let siblings = rpcTabs.filter { $0.locationKey == tab.locationKey }.count
+        guard siblings > 1 else { return base }
+        let label: String
+        if let name = tab.sessionName, !name.isEmpty {
+            label = name
+        } else if let file = tab.sessionFile {
+            label = String((file as NSString).lastPathComponent.prefix(18))
+        } else {
+            label = "new"
+        }
+        return "\(base) · \(label)"
+    }
+
     private func tabTitleParts(_ tab: RpcTab) -> (marker: String, name: String, color: NSColor?) {
-        let name = tab.displayName
+        let name = tabName(tab)
         if tab.isLaunching {
             return ("…", name, nil)
         }
@@ -10124,6 +10217,12 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     }
 
     @objc private func newSession() {
+        // Parallel mode: a new session is a new tab with its own pi, so the current
+        // tab's conversation keeps running.
+        if parallelSessionsEnabled, mode == .selfHost, activeRpcTab?.directory != nil {
+            openSessionTab(sessionPath: nil)
+            return
+        }
         guard mode == .selfHost,
               let tab = activeRpcTab,
               let session = tab.session,
@@ -10147,8 +10246,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     }
 
     @objc private func sessionMenuItemSelected(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String,
-              let tab = activeRpcTab,
+        guard let path = sender.representedObject as? String else { return }
+        // Parallel mode: the chosen session is (or becomes) its own tab with its own pi
+        // process, so the turn still running in this tab is untouched.
+        if parallelSessionsEnabled {
+            guard path != activeRpcTab?.sessionFile else { return }
+            openSessionTab(sessionPath: path)
+            return
+        }
+        guard let tab = activeRpcTab,
               let session = tab.session,
               session.isRunning else { return }
 
@@ -10685,7 +10791,12 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         switch mode {
         case .selfHost:
-            if let existing = rpcTabs.first(where: { $0.locationKey == key }) {
+            let blankActive = activeRpcTab.map {
+                $0.directory == nil && $0.session == nil
+            } ?? false
+            let keepBlankForNewSession = parallelSessionsEnabled && blankActive
+            if let existing = rpcTabs.first(where: { $0.locationKey == key }),
+               !keepBlankForNewSession {
                 if let blank = activeRpcTab,
                    blank.directory == nil,
                    blank.session == nil,
