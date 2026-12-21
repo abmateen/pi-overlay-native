@@ -1997,6 +1997,8 @@ struct ProfileTab {
     let path: String
     let active: Bool
     let session: String?
+    /// Parallel sessions for this tab: every session gets its own pi in its own tab.
+    var parallelSessions: Bool = false
 }
 
 /// Chat-account configuration carried by a profile. A profile with one of
@@ -2320,10 +2322,16 @@ final class ProfileStore {
             }
 
             var rawSession: String?
+            var tabFlags = ""
             if let separator = tabLine.firstIndex(of: "\t") {
                 let suffix = String(tabLine[tabLine.index(after: separator)...])
-                    .trimmingCharacters(in: .whitespaces)
-                rawSession = suffix.isEmpty ? nil : suffix
+                // Columns after the path: session file, then comma-separated flags.
+                // An empty session column keeps the flags in the third column.
+                let columns = suffix
+                    .split(separator: "\t", omittingEmptySubsequences: false)
+                    .map { String($0).trimmingCharacters(in: .whitespaces) }
+                rawSession = columns.first.flatMap { $0.isEmpty ? nil : $0 }
+                tabFlags = columns.dropFirst().joined(separator: ",").lowercased()
                 tabLine = String(tabLine[..<separator]).trimmingCharacters(in: .whitespaces)
             }
             guard !tabLine.isEmpty else { continue }
@@ -2344,7 +2352,8 @@ final class ProfileStore {
             profiles[index].tabs.append(ProfileTab(
                 path: TabLocationCodec.encode(host: location.host, path: location.path),
                 active: tabActive,
-                session: session
+                session: session,
+                parallelSessions: tabFlags.contains("parallel")
             ))
         }
 
@@ -2423,7 +2432,11 @@ final class ProfileStore {
             for tab in profile.tabs {
                 let marker = tab.active ? "* " : "  "
                 var line = marker + tab.path
-                if let session = tab.session { line += "\t" + session }
+                if tab.parallelSessions {
+                    line += "\t" + (tab.session ?? "") + "\tparallel"
+                } else if let session = tab.session {
+                    line += "\t" + session
+                }
                 lines.append(line)
             }
             lines.append("")
@@ -5485,6 +5498,9 @@ private final class StatusTabRef: NSObject {
 
 final class RpcTab {
     let id = UUID()
+    /// Per-tab parallel sessions: choosing a session or starting a new one opens it in
+    /// its own tab with its own pi process instead of switching inside this tab's child.
+    var parallelSessions = false
     var directory: URL?
     /// Set when this tab's pi runs on another machine over SSH. `directory`
     /// then holds the absolute remote working directory.
@@ -5969,6 +5985,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// IM profiles only: investigate incoming channel messages on their own and offer
     /// the drafted reply for confirmation.
     let autoInvestigateButton: IconButton
+    /// Per-tab: parallel sessions (one pi per session, each in its own tab).
+    let parallelSessionsButton: IconButton
     let sessionLabel: NSTextField
     let headerDivider: NSView
     let responseButton: NSButton
@@ -6060,32 +6078,24 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     private let imChats = ImChatStore()
     /// Display preferences outside profiles (e.g. the response style).
     private let uiStore = UiStore()
-    /// Parallel sessions: every session gets its own `pi --mode rpc` child in its own
-    /// tab, so switching to another session never interrupts a running turn. Off by
-    /// default; `PI_OVERLAY_PARALLEL_SESSIONS=1` (or `0`) overrides the saved setting.
+    /// The active tab's setting: parallel sessions are enabled per tab and saved with it
+    /// in profiles.conf (`parallel` flag column), not globally.
     private var parallelSessionsEnabled: Bool {
-        if let raw = ProcessInfo.processInfo.environment["PI_OVERLAY_PARALLEL_SESSIONS"]?
-            .lowercased() {
-            if ["1", "on", "true", "yes"].contains(raw) { return true }
-            if ["0", "off", "false", "no"].contains(raw) { return false }
-        }
-        return uiStore.value("parallel_sessions")?.lowercased() == "on"
+        activeRpcTab?.parallelSessions ?? false
     }
 
     @objc private func toggleParallelSessions() {
-        let next = !parallelSessionsEnabled
-        uiStore.set("parallel_sessions", to: next ? "on" : "off")
-        debugLog("parallel sessions=\(next ? "on" : "off")")
+        guard mode == .selfHost, let tab = activeRpcTab else { return }
+        tab.parallelSessions.toggle()
+        debugLog("parallel sessions=\(tab.parallelSessions ? "on" : "off") tab=\(tabTitle(tab))")
         flashStatus(
-            next ? "PARALLEL SESSIONS ON" : "PARALLEL SESSIONS OFF",
-            tone: next ? .ok : .warn
+            tab.parallelSessions ? "PARALLEL SESSIONS ON (THIS TAB)" : "PARALLEL SESSIONS OFF",
+            tone: tab.parallelSessions ? .ok : .warn
         )
+        saveOpenTabs()
+        applyParallelSessionsButton()
         rebuildTabBar()
         updateStatusItem()
-    }
-
-    @objc private func toggleParallelSessionsFromMenu(_ sender: NSMenuItem) {
-        toggleParallelSessions()
     }
 
     /// Env wins over the stored setting, so a style can be tried without saving it.
@@ -6477,6 +6487,19 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         autoInvestigateButton.isHidden = true
         container.addSubview(autoInvestigateButton)
 
+        parallelSessionsButton = IconButton(
+            symbol: "square.split.2x1",
+            size: 14,
+            tint: Theme.textSecondary,
+            tooltip: "Parallel sessions for this tab: each session gets its own pi in its own tab"
+        )
+        parallelSessionsButton.layer?.cornerRadius = Theme.fieldRadius
+        parallelSessionsButton.layer?.borderWidth = 1
+        parallelSessionsButton.layer?.borderColor = Theme.border.cgColor
+        parallelSessionsButton.baseFill = Theme.field
+        parallelSessionsButton.isHidden = mode != .selfHost
+        container.addSubview(parallelSessionsButton)
+
         // Tab strip (RPC self mode only)
         tabBar = NSView(frame: .zero)
         tabBar.wantsLayer = true
@@ -6837,6 +6860,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         autoInvestigateButton.target = self
         autoInvestigateButton.action = #selector(toggleAutoInvestigate)
         autoInvestigateButton.sendAction(on: [.leftMouseDown])
+
+        parallelSessionsButton.target = self
+        parallelSessionsButton.action = #selector(toggleParallelSessions)
+        parallelSessionsButton.sendAction(on: [.leftMouseDown])
         responseWebView.navigationDelegate = self
         responseWebView.loadHTMLString(Self.markdownHTML(style: responseStyle), baseURL: nil)
 
@@ -7107,6 +7134,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             tab.remoteHost = location.host
             tab.directory = url
             tab.sessionFile = entry.session
+            tab.parallelSessions = entry.parallelSessions
             rpcTabs.append(tab)
             restored.append((tab, entry.active))
         }
@@ -7138,7 +7166,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             return ProfileTab(
                 path: tab.locationKey,
                 active: tab.id == activeRpcTabID,
-                session: tab.sessionFile
+                session: tab.sessionFile,
+                parallelSessions: tab.parallelSessions
             )
         }
         let live = Set(tabs.map { $0.path })
@@ -8587,6 +8616,20 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         rebuildProfileMenu()
     }
 
+    private func applyParallelSessionsButton() {
+        let on = activeRpcTab?.parallelSessions == true
+        parallelSessionsButton.setSymbol(
+            "square.split.2x1",
+            size: 14,
+            tint: on ? Theme.accent : Theme.textSecondary
+        )
+        parallelSessionsButton.baseFill = on ? Theme.accentSoft : Theme.field
+        parallelSessionsButton.toolTip = on
+            ? "Parallel sessions are on for this tab: sessions open in their own tabs with their own pi, so switching never stops a running turn"
+            : "Parallel sessions for this tab: each session gets its own pi in its own tab"
+        parallelSessionsButton.needsDisplay = true
+    }
+
     private func applyAutoInvestigateButton() {
         let on = profiles.first(where: { $0.name == activeProfileName })?.im?.autoInvestigate == true
         autoInvestigateButton.setSymbol(
@@ -9282,18 +9325,6 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         if mode == .selfHost {
             menu.addItem(.separator())
-            let parallelItem = NSMenuItem(
-                title: "Parallel Sessions (one pi per session)",
-                action: #selector(toggleParallelSessions),
-                keyEquivalent: ""
-            )
-            parallelItem.target = self
-            parallelItem.state = parallelSessionsEnabled ? .on : .off
-            parallelItem.toolTip =
-                "Each session runs its own pi process in its own tab: switching sessions "
-                + "no longer stops a running turn"
-            menu.addItem(parallelItem)
-
             let styleItem = NSMenuItem(
                 title: "Response Style",
                 action: nil,
@@ -9976,6 +10007,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         tab.remoteHost = current.remoteHost
         tab.directory = directory
         tab.sessionFile = sessionPath
+        tab.parallelSessions = current.parallelSessions
         rpcTabs.append(tab)
         activateRpcTab(tab)
         startRpcSession(in: tab, directory: directory, resumeLatest: false)
@@ -14399,7 +14431,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             tabBar, statusLabel, targetLabel, terminalTitleLabel,
             directoryPopup, modelPopup, modelRefreshButton, thinkingPopup, pidLabel, sessionIcon, sessionLabel,
             sessionPopup, newSessionButton, syncThreadsButton, autoInvestigateButton,
-            headerDivider,
+            parallelSessionsButton, headerDivider,
             responseButton, responseDivider, queryPopup, thinkingButton, responseWebView,
             responseCopyButton, responseDownloadButton, responseExpandButton,
             footerView, terminalButton, panelButton, hideButton, compactButton,
@@ -14686,15 +14718,17 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         sessionLabel.isHidden = !showSessionRow
         sessionPopup.isHidden = !showSessionRow
         newSessionButton.isHidden = !showSessionRow
+        parallelSessionsButton.isHidden = !showSessionRow
         if showSessionRow {
             sessionIcon.frame = NSRect(x: 18, y: sessionRowY + 9, width: 18, height: 18)
             sessionLabel.frame = NSRect(x: 42, y: sessionRowY + 9, width: 70, height: 18)
             let plusSize: CGFloat = 34
-            // The IM-only buttons sit after "+", so it keeps the right edge when they
-            // are hidden.
+            // Order after the Sessions popup: "+", then the per-tab parallel toggle, then
+            // the IM-only buttons. Hidden ones give their space back.
             syncThreadsButton.isHidden = !activeProfileIsIm
             autoInvestigateButton.isHidden = !activeProfileIsIm
             applyAutoInvestigateButton()
+            applyParallelSessionsButton()
             var rightEdge = width - 16
             if activeProfileIsIm {
                 autoInvestigateButton.frame = NSRect(
@@ -14712,6 +14746,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 )
                 rightEdge = syncThreadsButton.frame.minX - 6
             }
+            parallelSessionsButton.frame = NSRect(
+                x: rightEdge - plusSize,
+                y: sessionRowY,
+                width: plusSize,
+                height: plusSize
+            )
+            rightEdge = parallelSessionsButton.frame.minX - 6
             newSessionButton.frame = NSRect(
                 x: rightEdge - plusSize,
                 y: sessionRowY,

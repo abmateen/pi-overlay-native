@@ -162,7 +162,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **Copy Newest Chat Message** | Profile menu, when messages are waiting: put the newest one on the clipboard. Nothing is inserted into the prompt box by itself |
 | **Clear Chat Messages (n)** | Profile menu: drop the queued chat messages for the active profile |
 | **Footer clock** | `⏳3s` while the active tab waits for its first visible output, then `🧠1.2s` (first reasoning token, shown with 💡 on) or `⚡3.6s` (first answer token, shown with 💡 off), left of the tok/s number |
-| **Parallel Sessions** | Menu-bar menu toggle: one `pi` child per session in its own tab, so switching sessions never interrupts a running turn (`parallel_sessions = on` in `ui.conf`) |
+| **Parallel toggle next to ＋** | Sessions row, every self-mode profile: one `pi` child per session in its own tab, so switching sessions never interrupts a running turn. Saved per tab (`parallel` column in `profiles.conf`) |
 | **Response Style** | Menu-bar menu: `Classic (light)` or `Terminal (dark, mono)` answer rendering, saved to `ui.conf` |
 | **Footer Lark pill** | IM profiles only: `● Lark 2/2 · 27 ev [Stop]` — channel event-stream state and a Start/Stop button for this profile's subscriptions (`lark-cli event consume`) |
 | **Menu-bar icon** | Pending/completed status across profiles (icon only; the timing stays in the footer, though the tooltip and tab rows report it). **Send Test Notification** (check that banners arrive), **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
@@ -1116,9 +1116,10 @@ With the flag off:
 
 By default a tab owns one `pi --mode rpc` child and choosing another session in the
 Sessions dropdown sends `switch_session` to it — pi then drops what the current session
-was doing. Turn on **Parallel Sessions (one pi per session)** in the menu-bar menu (or
-`parallel_sessions = on` in `ui.conf`, or `PI_OVERLAY_PARALLEL_SESSIONS=1` for one run)
-and every session gets its own process and its own tab instead:
+was doing. The split-pane toggle in the Sessions row, right after **＋**, turns on
+parallel sessions **for that tab** (accent-tinted while on; saved with the tab in
+`profiles.conf` as a `parallel` flag column, and inherited by tabs it opens). With it on
+every session gets its own process and its own tab instead:
 
 - **Sessions dropdown** — picking a session activates the tab already showing it, or
   opens a new tab for that folder pinned to that session and starts its own `pi`. The
@@ -1126,8 +1127,9 @@ and every session gets its own process and its own tab instead:
 - **＋** (new session) opens a new tab in the same folder with a fresh session.
 - **Tab strip** — tabs that share a folder show the session name (or a short session
   file id) after the folder: `Staging Alerts · OOMKilled alert`.
-- **profiles.conf** — one line per tab; two tabs can share a path because the session
-  column differs, and restore dedupes on path + session so they all come back.
+- **profiles.conf** — one line per tab, optionally a third `parallel` column after the
+  session: `path⇥session⇥parallel`. Two tabs can share a path because the session column
+  differs, and restore dedupes on path + session so they all come back.
 - Switching *folders* from the directory dropdown is unchanged (it activates the tab
   for that folder); closing a tab stops only its own child.
 
