@@ -15,17 +15,13 @@ let TIOCSTI: UInt = 0x80017472 // macOS: _IOW('t', 114, char)
 
 func debugLog(_ message: String) {
     let line = "[\(Date())] \(message)\n"
-    let path = "/tmp/pi-overlay-native.log"
-    if FileManager.default.fileExists(atPath: path) {
-        if let data = line.data(using: .utf8),
-           let fh = FileHandle(forWritingAtPath: path) {
-            fh.seekToEndOfFile()
-            fh.write(data)
-            try? fh.close()
-        }
-    } else {
-        try? line.write(toFile: path, atomically: true, encoding: .utf8)
-    }
+    // O_APPEND: two processes logging at once (an overlay plus a scripted test run)
+    // used to seek to the same offset and overwrite each other's lines.
+    let fd = open("/tmp/pi-overlay-native.log", O_WRONLY | O_CREAT | O_APPEND, 0o644)
+    guard fd >= 0 else { return }
+    defer { close(fd) }
+    let bytes = Array(line.utf8)
+    _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
 }
 // Ignore job-control signals so a background overlay doesn't get suspended
 // when it writes to the terminal.
@@ -6070,6 +6066,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     let footerView: FooterView
 
     private var responseExpanded = false
+    /// Last response-panel visibility seen in `layoutViews`, so a hide/show logs once.
+    private var responsePanelShown: Bool?
     private var responseUserCollapsed = false
     private var responseText = ""
     private var sessionQueries: [SessionQuery] = []
@@ -11189,9 +11187,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 }
             }
             if tab.selectedQueryID == nil || tab.selectedQueryID == tab.queries.last?.id {
-                tab.responseText = finalText
-                if !finalText.isEmpty && !tab.responseExpanded && !tab.responseUserCollapsed {
-                    tab.responseExpanded = true
+                // A turn that ends without assistant text (tool-only, aborted) must
+                // not blank the answer the panel is still showing.
+                if !finalText.isEmpty {
+                    tab.responseText = finalText
+                    if !tab.responseExpanded && !tab.responseUserCollapsed {
+                        tab.responseExpanded = true
+                    }
                 }
                 if isActive { renderTabResponse(tab) }
             }
@@ -13230,7 +13232,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
         let answer = processing
             ? (tab.streamingText.isEmpty ? tab.responseText : tab.streamingText)
-            : tab.responseText
+            : (tab.responseText.isEmpty ? tab.latestAnswerText : tab.responseText)
 
         // The transcript keeps every reasoning block and tool call of the turn in
         // order, like the TUI; the plain thinking string is the fallback for history.
@@ -14414,6 +14416,14 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if isCompact { exitCompact() }
         isMinimized.toggle()
         window.minSize = isMinimized ? NSSize(width: 300, height: collapsedHeight) : baseMinSize
+        if isMinimized {
+            // Keep the 56 pt tab strip out of the frame autosave: a relaunch must
+            // reopen the full window, never a collapsed one.
+            setFrameAutosave(false)
+        } else {
+            // Re-enabling autosave reapplies the last saved (expanded) frame.
+            setFrameAutosave(true)
+        }
 
         var frame = window.frame
         let target: CGFloat
@@ -14434,6 +14444,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         // The width is free to shrink while collapsed; restore a usable one.
         if !isMinimized { frame.size.width = max(frame.size.width, baseMinSize.width) }
         window.setFrame(frame, display: true)
+        debugLog(
+            "minimize toggled collapsed=\(isMinimized) height=\(Int(target)) "
+                + "responseExpanded=\(responseExpanded)"
+        )
 
         updateMinimizeButton()
 
@@ -14663,6 +14677,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     @objc func toggleResponse() {
         guard !responseText.isEmpty else { return }
         responseExpanded.toggle()
+        debugLog("response panel toggled expanded=\(responseExpanded)")
         responseUserCollapsed = !responseExpanded
         if mode == .selfHost, let tab = activeRpcTab {
             tab.responseExpanded = responseExpanded
@@ -14740,6 +14755,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let textY: CGFloat = Theme.footerHeight + 8
         let sessionRow = sessionRowExtra
         let responseVisible = responseExpanded && !isMinimized
+        if responseVisible != responsePanelShown {
+            responsePanelShown = responseVisible
+            debugLog(
+                "response panel visible=\(responseVisible) expanded=\(responseExpanded) "
+                    + "tabExpanded=\(activeRpcTab?.responseExpanded ?? false) "
+                    + "minimized=\(isMinimized) compact=\(isCompact) "
+                    + "tab=\(activeRpcTab?.displayName ?? "-")"
+            )
+        }
         let headerRowHeight: CGFloat = 34
         let headerRowY = headerBase - 10 - headerRowHeight
         let sessionRowHeight: CGFloat = 34
