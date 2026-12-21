@@ -11089,7 +11089,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             tab.responseText = display
             tab.responseExpanded = true
             tab.responseUserCollapsed = false
-            renderMarkdown(in: tab.webView, text: display)
+            // The webview is shared by the tab's sessions: a background session's
+            // failure must not overwrite what the tab is showing.
+            if isActive { renderMarkdown(in: tab.webView, text: display) }
         }
 
         if isActive {
@@ -11257,26 +11259,34 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         case "tool_execution_end":
             let callID = record["toolCallId"] as? String ?? ""
-            if tab.activeTool == nil || callID.isEmpty || tab.activeTool?.callID == callID {
-                let seconds = tab.activeTool.map { Int(Date().timeIntervalSince($0.startedAt)) } ?? 0
-                finishTool(
-                    callID: callID,
-                    output: TurnTool.text(from: record["result"]),
-                    isError: record["isError"] as? Bool == true,
-                    duration: tab.activeTool.map { Date().timeIntervalSince($0.startedAt) },
-                    tab: tab,
-                    isActive: isActive
-                )
-                debugLog(
-                    "rpc tool end tab=\(tabTitle(tab)) name=\(tab.activeTool?.name ?? "-") "
-                        + "seconds=\(seconds) error=\(record["isError"] as? Bool == true)"
-                )
-                tab.activeTool = nil
-                if isActive {
-                    updateResponseButton()
-                    showIdleStatus()
-                    if responseExpanded { scheduleLiveResponseRender() }
-                }
+            // pi can run the tool calls of one message concurrently, so this end can
+            // belong to a call other than the one the pill is showing — match by id
+            // instead of skipping it (skipping left that call "running" forever).
+            let finished = tab.turnSegments.last(where: {
+                guard case .tool(let tool) = $0 else { return false }
+                return callID.isEmpty ? tool.duration == nil : tool.callID == callID
+            })
+            let finishedTool: TurnTool? = finished.flatMap {
+                if case .tool(let tool) = $0 { return tool }
+                return nil
+            }
+            finishTool(
+                callID: callID,
+                output: TurnTool.text(from: record["result"]),
+                isError: record["isError"] as? Bool == true,
+                tab: tab,
+                isActive: isActive
+            )
+            debugLog(
+                "rpc tool end tab=\(tabTitle(tab)) name=\(finishedTool?.name ?? "-") "
+                    + "seconds=\(finishedTool.map { Int(Date().timeIntervalSince($0.startedAt)) } ?? 0) "
+                    + "error=\(record["isError"] as? Bool == true)"
+            )
+            refreshActiveTool(tab)
+            if isActive {
+                updateResponseButton()
+                showIdleStatus()
+                if responseExpanded { scheduleLiveResponseRender() }
             }
 
         case "message_start":
@@ -11285,6 +11295,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 tab.tokensPerSecond = nil
                 tab.streamedChars = 0
                 tab.estimatedTokensPerSecond = nil
+                // A turn has one assistant message per tool round. These buffers are
+                // per message: carrying them over appends the next round's deltas to
+                // the previous round's reasoning and repeats blocks in the transcript.
+                tab.streamingText = ""
+                tab.streamingThinking = ""
             }
 
         case "message_update":
@@ -11376,10 +11391,14 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                         tab.thinkingText = thinking
                         setThinking(thinking, tab: tab)
                     } else if !tab.streamingThinking.isEmpty {
+                        // Deltas arrived but the final message carried no reasoning
+                        // field; keep what streamed for this message only.
                         tab.thinkingText = tab.streamingThinking
                         setThinking(tab.streamingThinking, tab: tab)
                     }
-                    tab.streamingThinking = tab.thinkingText
+                    // Do not carry this message's reasoning into the next one: a
+                    // tool-round message with no thinking would repeat the block.
+                    tab.streamingThinking = ""
                     if !tab.thinkingText.isEmpty {
                         debugLog(
                             "rpc thinking tab=\(tabTitle(tab)) chars=\(tab.thinkingText.count)"
@@ -11965,14 +11984,21 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             }
             updateFooter()
             updateStatusItem()
-        } else if type == "agent_start" || type == "agent_settled" || type == "response"
-            || type == "extension_ui_request" {
-            // One line per turn milestone for a background session; delta events would
-            // flood the log and change nothing on screen.
-            debugLog(
-                "rpc background tab=\(tab.displayName) type=\(type) "
-                    + "status=\(slot.status == .processing ? "processing" : slot.status == .done ? "done" : "idle")"
-            )
+        } else {
+            // A background session starting or settling changes the tab strip's
+            // background-busy marker, so the strip has to be rebuilt.
+            if slot.status != previousStatus, tab.id == activeRpcTabID {
+                rebuildTabBar()
+            }
+            if type == "agent_start" || type == "agent_settled" || type == "response"
+                || type == "extension_ui_request" {
+                // One line per turn milestone for a background session; delta events
+                // would flood the log and change nothing on screen.
+                debugLog(
+                    "rpc background tab=\(tab.displayName) type=\(type) "
+                        + "status=\(slot.status == .processing ? "processing" : slot.status == .done ? "done" : "idle")"
+                )
+            }
         }
     }
 
@@ -13256,11 +13282,29 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
     }
 
+    /// Points `activeTool` at the newest tool segment still running, or clears it when
+    /// every tool call has ended. Parallel tool calls mean several can be open at once.
+    private func refreshActiveTool(_ tab: RpcTab) {
+        let open: TurnTool? = tab.turnSegments.reversed().lazy.compactMap { segment in
+            if case .tool(let tool) = segment, tool.duration == nil { return tool }
+            return nil
+        }.first
+        guard let open else {
+            tab.activeTool = nil
+            return
+        }
+        tab.activeTool = ToolActivity(
+            callID: open.callID,
+            name: open.name,
+            summary: open.summary,
+            startedAt: open.startedAt
+        )
+    }
+
     private func finishTool(
         callID: String,
         output: String,
         isError: Bool,
-        duration: TimeInterval?,
         tab: RpcTab,
         isActive: Bool
     ) {
@@ -13272,7 +13316,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
               case .tool(var tool) = tab.turnSegments[index] else { return }
         if !output.isEmpty { tool.output = output }
         tool.isError = isError
-        tool.duration = duration
+        // Measured from the segment's own start: the end event may arrive for a call
+        // that is not the one the pill was showing, so the active tool's start is wrong.
+        tool.duration = Date().timeIntervalSince(tool.startedAt)
         tab.turnSegments[index] = .tool(tool)
         if isActive, tab.showThinking {
             scheduleLiveResponseRender()
