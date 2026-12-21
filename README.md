@@ -84,7 +84,8 @@ move it.
 - `pi 42165` is the live RPC child PID for the active tab.
 - The menu-bar icon is just the π badge — no text next to it. The first-response
   clock lives in the window footer (see below); hovering the icon and the per-tab rows
-  in its menu still report it, which is where parallel tabs can be compared.
+  in its menu still report it, and with Parallel sessions on the Sessions dropdown
+  marks sessions that already have their own child with `●`.
 - The **Sessions** row is a dropdown listing the saved conversations for the
   active tab's directory, newest first. Entries show the session name (or the
   first user message when the session has none) plus a timestamp; the current
@@ -162,7 +163,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **Copy Newest Chat Message** | Profile menu, when messages are waiting: put the newest one on the clipboard. Nothing is inserted into the prompt box by itself |
 | **Clear Chat Messages (n)** | Profile menu: drop the queued chat messages for the active profile |
 | **Footer clock** | `⏳3s` while the active tab waits for its first visible output, then `🧠1.2s` (first reasoning token, shown with 💡 on) or `⚡3.6s` (first answer token, shown with 💡 off), left of the tok/s number |
-| **Parallel toggle next to ＋** | Sessions row, every self-mode profile: one `pi` child per session in its own tab, so switching sessions never interrupts a running turn. Saved per tab (`parallel` column in `profiles.conf`) |
+| **Parallel toggle next to ＋** | Sessions row, every self-mode profile: each session gets its own `pi` child in this tab, so switching sessions never interrupts a running turn. Saved per tab (`parallel` column in `profiles.conf`) |
 | **Response Style** | Menu-bar menu: `Classic (light)` or `Terminal (dark, mono)` answer rendering, saved to `ui.conf` |
 | **Footer Lark pill** | IM profiles only: `● Lark 2/2 · 27 ev [Stop]` — channel event-stream state and a Start/Stop button for this profile's subscriptions (`lark-cli event consume`) |
 | **Menu-bar icon** | Pending/completed status across profiles (icon only; the timing stays in the footer, though the tooltip and tab rows report it). **Send Test Notification** (check that banners arrive), **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
@@ -1118,20 +1119,28 @@ By default a tab owns one `pi --mode rpc` child and choosing another session in 
 Sessions dropdown sends `switch_session` to it — pi then drops what the current session
 was doing. The split-pane toggle in the Sessions row, right after **＋**, turns on
 parallel sessions **for that tab** (accent-tinted while on; saved with the tab in
-`profiles.conf` as a `parallel` flag column, and inherited by tabs it opens). With it on
-every session gets its own process and its own tab instead:
+`profiles.conf` as a `parallel` flag column). With it on, the session is the unit of
+parallelism: the tab stays one tab, but every session it shows gets its own `pi --mode
+rpc` child (a *slot* — its own process, transcript, thinking, footer numbers and turn):
 
-- **Sessions dropdown** — picking a session activates the tab already showing it, or
-  opens a new tab for that folder pinned to that session and starts its own `pi`. The
-  turn running in the current tab keeps going.
-- **＋** (new session) opens a new tab in the same folder with a fresh session.
-- **Tab strip** — tabs that share a folder show the session name (or a short session
-  file id) after the folder: `Staging Alerts · OOMKilled alert`.
+- **Sessions dropdown** — picking a session shows it in the same tab. A session this tab
+  already runs just switches the view back to its child (marked `●` in the list, with a
+  tooltip saying whether its turn is still running). A session it has not opened yet
+  starts its own `pi --mode rpc --session <file>`, so the session being left keeps
+  running in the background — nothing is sent `switch_session`.
+- **＋** (new session) starts a fresh `pi` in a new slot of the same tab; the previous
+  session keeps its child and its turn.
+- **Tab strip** — while a background slot is running a turn the tab shows `◐` (the
+  active session's own `●`/`✓` wins when it is the busy one).
+- **Running background sessions** keep updating their own state (text, thinking, tool
+  activity, footer numbers) and still notify on settle. Dialogs from `extension_ui`
+  are queued with the session that asked, so they are answered on the right child.
+- **Restart / close** — restarting the session restarts only the active slot's child;
+  closing a tab stops every child it owns. Changing a tab's folder drops the slots that
+  belonged to the old folder.
 - **profiles.conf** — one line per tab, optionally a third `parallel` column after the
-  session: `path⇥session⇥parallel`. Two tabs can share a path because the session column
-  differs, and restore dedupes on path + session so they all come back.
-- Switching *folders* from the directory dropdown is unchanged (it activates the tab
-  for that folder); closing a tab stops only its own child.
+  session: `path⇥session⇥parallel`. Only the active session of a tab is persisted; the
+  other slot children are per-run and go away on quit.
 
 ### Response style
 

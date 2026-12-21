@@ -5496,15 +5496,11 @@ private final class StatusTabRef: NSObject {
     }
 }
 
-final class RpcTab {
-    let id = UUID()
-    /// Per-tab parallel sessions: choosing a session or starting a new one opens it in
-    /// its own tab with its own pi process instead of switching inside this tab's child.
-    var parallelSessions = false
-    var directory: URL?
-    /// Set when this tab's pi runs on another machine over SSH. `directory`
-    /// then holds the absolute remote working directory.
-    var remoteHost: RemoteHost?
+/// One pi `--mode rpc` session inside a tab: its child process, its conversation and
+/// the numbers the footer shows. A tab starts with one; with Parallel Sessions on,
+/// every session the tab shows gets its own slot, so switching sessions in the
+/// Sessions dropdown never drops a running turn.
+final class RpcSessionSlot {
     var session: RpcSession?
     var isLaunching = false
     var status: KeyTapeView.AgentStatus = .idle
@@ -5520,72 +5516,123 @@ final class RpcTab {
     /// Pending `get_available_models` polls after a model refresh restart. pi's
     /// catalog fetch is fire-and-forget, so the first reply can still be stale.
     var modelRefreshRetries = 0
-    /// Set while a compaction is running for this tab. Compaction makes its own
-    /// model call that can take far longer than a flash, so the status has to hold
-    /// until `compaction_end` rather than reverting after 1.4s.
+    /// Set while a compaction is running. Compaction makes its own model call that
+    /// can take far longer than a flash, so the status holds until `compaction_end`.
     var isCompacting = false
-    /// The last compaction's before/after counts, drawn in the footer. Compaction is
-    /// the only event that moves the meter without an answer, so the footer has to
-    /// show what the number came from.
+    /// The last compaction's before/after counts, drawn in the footer.
     var compactedBefore: Int?
     var compactedAfter: Int?
     var assistantText = ""
     var streamingText = ""
     /// The tool running right now, if any. Cleared by its `tool_execution_end`.
     var activeTool: ToolActivity?
-    /// Set when this tab is investigating a channel message on its own; the reply is
-    /// offered for confirmation when the turn settles.
+    /// Set when this session is investigating a channel message on its own; the
+    /// reply is offered for confirmation when the turn settles.
     var autoInvestigation: AutoInvestigation?
-
     /// The turn's transcript: reasoning and tool calls in the order they happened.
-    /// Retained after the turn ends (the finished turn keeps its thinking) and reset
-    /// when the next prompt starts or the pi child is replaced.
+    /// Retained after the turn ends and reset when the next prompt starts.
     var turnSegments: [TurnSegment] = []
-
     /// Thinking/reasoning for the current turn and the live stream.
     var thinkingText = ""
     var streamingThinking = ""
-    /// Show the thinking section in the response panel for this tab.
-    var showThinking = false
     var latestAnswerText = ""
-    /// Last provider/command error, so a settled run with no text can still
-    /// leave a visible message in the response panel.
+    /// Last provider/command error, so a settled run with no text can still leave a
+    /// visible message in the response panel.
     var lastError: String?
     var responseText = ""
     var responseExpanded = false
     var responseUserCollapsed = false
     var queries: [SessionQuery] = []
-    /// Discoverable commands for this tab; filtered to skills + mcp.
+    /// Discoverable commands for this session; filtered to skills + mcp.
     var commands: [PiCommand] = []
     var selectedQueryID: String?
     var rawText = ""
     var tape: [String] = []
-    /// Reasoning effort for this tab plus the levels the current model supports.
-    /// `["off"]` alone means the model cannot reason, which is what makes the
-    /// dropdown read as disabled rather than missing.
+    /// Reasoning effort plus the levels the current model supports.
     var thinkingLevel: String?
     var thinkingLevels: [String] = []
-
-    /// Footer numbers: current context estimate, the model's context window,
-    /// and the output token rate for this tab's running or last turn.
+    /// Footer numbers: context estimate, the model's context window, output rate.
     var contextTokens: Int?
     var contextWindow: Int?
     var tokensPerSecond: Double?
-    /// Wall clock when this tab's assistant response started, for the live rate.
+    /// Wall clock when the assistant response started, for the live rate.
     var responseStartedAt: Date?
     /// When the prompt was handed to pi, and when the first *thinking* and the first
-    /// *answer* token came back. Both are kept because the two are what the eye waits
-    /// for depending on the view: with the thinking panel open the reasoning is the
-    /// first visible output, with it closed only the answer is.
+    /// *answer* token came back.
     var promptSentAt: Date?
     var firstThinkingAt: Date?
     var firstTextAt: Date?
     var timeToFirstThinking: TimeInterval?
     var timeToFirstText: TimeInterval?
-    /// Output streamed so far this turn. Providers only report usage in the final
-    /// chunk, so a live rate has to come from what has actually streamed.
+    /// Output streamed so far this turn, for the live rate estimate.
     var streamedChars = 0
     var estimatedTokensPerSecond: Double?
+    /// `true` once this slot has been bound to a session file or a live child.
+    var hasSession: Bool { session != nil || sessionFile != nil }
+}
+
+/// A tab is a folder plus one or more sessions (slots). `activeSlot` is the session on
+/// screen; the tab's forwarding properties below read and write that slot, so the rest
+/// of the controller works on a tab without knowing about slots.
+final class RpcTab {
+    let id = UUID()
+    /// Per-tab parallel sessions: choosing a session or starting a new one keeps its
+    /// own pi process in this tab instead of sending `switch_session` to one child.
+    var parallelSessions = false
+    var directory: URL?
+    /// Set when this tab's pi runs on another machine over SSH. `directory`
+    /// then holds the absolute remote working directory.
+    var remoteHost: RemoteHost?
+    /// One slot per session; `activeSlot` is always one of them.
+    var slots: [RpcSessionSlot] = []
+    var activeSlot = RpcSessionSlot()
+    /// Show the thinking section in the response panel for this tab.
+    var showThinking = false
+
+    var session: RpcSession? { get { activeSlot.session } set { activeSlot.session = newValue } }
+    var isLaunching: Bool { get { activeSlot.isLaunching } set { activeSlot.isLaunching = newValue } }
+    var status: KeyTapeView.AgentStatus { get { activeSlot.status } set { activeSlot.status = newValue } }
+    var exitStatus: Int32? { get { activeSlot.exitStatus } set { activeSlot.exitStatus = newValue } }
+    var currentModel: [String: Any]? { get { activeSlot.currentModel } set { activeSlot.currentModel = newValue } }
+    var models: [[String: Any]]? { get { activeSlot.models } set { activeSlot.models = newValue } }
+    var sessionFile: String? { get { activeSlot.sessionFile } set { activeSlot.sessionFile = newValue } }
+    var sessionName: String? { get { activeSlot.sessionName } set { activeSlot.sessionName = newValue } }
+    var pendingSessionName: String? { get { activeSlot.pendingSessionName } set { activeSlot.pendingSessionName = newValue } }
+    var reloadPending: Bool { get { activeSlot.reloadPending } set { activeSlot.reloadPending = newValue } }
+    var modelRefreshRetries: Int { get { activeSlot.modelRefreshRetries } set { activeSlot.modelRefreshRetries = newValue } }
+    var isCompacting: Bool { get { activeSlot.isCompacting } set { activeSlot.isCompacting = newValue } }
+    var compactedBefore: Int? { get { activeSlot.compactedBefore } set { activeSlot.compactedBefore = newValue } }
+    var compactedAfter: Int? { get { activeSlot.compactedAfter } set { activeSlot.compactedAfter = newValue } }
+    var assistantText: String { get { activeSlot.assistantText } set { activeSlot.assistantText = newValue } }
+    var streamingText: String { get { activeSlot.streamingText } set { activeSlot.streamingText = newValue } }
+    var activeTool: ToolActivity? { get { activeSlot.activeTool } set { activeSlot.activeTool = newValue } }
+    var autoInvestigation: AutoInvestigation? { get { activeSlot.autoInvestigation } set { activeSlot.autoInvestigation = newValue } }
+    var turnSegments: [TurnSegment] { get { activeSlot.turnSegments } set { activeSlot.turnSegments = newValue } }
+    var thinkingText: String { get { activeSlot.thinkingText } set { activeSlot.thinkingText = newValue } }
+    var streamingThinking: String { get { activeSlot.streamingThinking } set { activeSlot.streamingThinking = newValue } }
+    var latestAnswerText: String { get { activeSlot.latestAnswerText } set { activeSlot.latestAnswerText = newValue } }
+    var lastError: String? { get { activeSlot.lastError } set { activeSlot.lastError = newValue } }
+    var responseText: String { get { activeSlot.responseText } set { activeSlot.responseText = newValue } }
+    var responseExpanded: Bool { get { activeSlot.responseExpanded } set { activeSlot.responseExpanded = newValue } }
+    var responseUserCollapsed: Bool { get { activeSlot.responseUserCollapsed } set { activeSlot.responseUserCollapsed = newValue } }
+    var queries: [SessionQuery] { get { activeSlot.queries } set { activeSlot.queries = newValue } }
+    var commands: [PiCommand] { get { activeSlot.commands } set { activeSlot.commands = newValue } }
+    var selectedQueryID: String? { get { activeSlot.selectedQueryID } set { activeSlot.selectedQueryID = newValue } }
+    var rawText: String { get { activeSlot.rawText } set { activeSlot.rawText = newValue } }
+    var tape: [String] { get { activeSlot.tape } set { activeSlot.tape = newValue } }
+    var thinkingLevel: String? { get { activeSlot.thinkingLevel } set { activeSlot.thinkingLevel = newValue } }
+    var thinkingLevels: [String] { get { activeSlot.thinkingLevels } set { activeSlot.thinkingLevels = newValue } }
+    var contextTokens: Int? { get { activeSlot.contextTokens } set { activeSlot.contextTokens = newValue } }
+    var contextWindow: Int? { get { activeSlot.contextWindow } set { activeSlot.contextWindow = newValue } }
+    var tokensPerSecond: Double? { get { activeSlot.tokensPerSecond } set { activeSlot.tokensPerSecond = newValue } }
+    var responseStartedAt: Date? { get { activeSlot.responseStartedAt } set { activeSlot.responseStartedAt = newValue } }
+    var promptSentAt: Date? { get { activeSlot.promptSentAt } set { activeSlot.promptSentAt = newValue } }
+    var firstThinkingAt: Date? { get { activeSlot.firstThinkingAt } set { activeSlot.firstThinkingAt = newValue } }
+    var firstTextAt: Date? { get { activeSlot.firstTextAt } set { activeSlot.firstTextAt = newValue } }
+    var timeToFirstThinking: TimeInterval? { get { activeSlot.timeToFirstThinking } set { activeSlot.timeToFirstThinking = newValue } }
+    var timeToFirstText: TimeInterval? { get { activeSlot.timeToFirstText } set { activeSlot.timeToFirstText = newValue } }
+    var streamedChars: Int { get { activeSlot.streamedChars } set { activeSlot.streamedChars = newValue } }
+    var estimatedTokensPerSecond: Double? { get { activeSlot.estimatedTokensPerSecond } set { activeSlot.estimatedTokensPerSecond = newValue } }
 
     var isRemote: Bool { remoteHost != nil }
 
@@ -5609,7 +5656,28 @@ final class RpcTab {
     let webView: WKWebView
 
     init() {
+        let slot = RpcSessionSlot()
+        activeSlot = slot
+        slots = [slot]
         webView = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+    }
+
+    /// The slot owning `session`, if this tab started it.
+    func slot(for session: RpcSession) -> RpcSessionSlot? {
+        slots.first { $0.session === session }
+    }
+
+    /// True when a session other than the one on screen is running a turn.
+    var backgroundSlotProcessing: Bool {
+        slots.contains { $0 !== activeSlot && $0.status == .processing }
+    }
+
+    /// Stops every child this tab owns, including background sessions.
+    func stopAllSessions() {
+        for slot in slots {
+            slot.session?.stop()
+            slot.session = nil
+        }
     }
 }
 
@@ -6127,7 +6195,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// new thread makes one session and one root lookup.
     private var imThreadJobs: Set<String> = []
     private var pendingSessions: Set<String> = []
-    private var dialogQueue: [(tabID: UUID, request: [String: Any])] = []
+    private var dialogQueue: [(tabID: UUID, session: RpcSession, request: [String: Any])] = []
     private var dialogVisible = false
     /// Kept while the remote folder sheet is up.
     private var remoteBrowser: RemoteFolderBrowser?
@@ -7124,11 +7192,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 url = normalized
             }
             let key = TabLocationCodec.encode(host: location.host, path: url.path)
-            // Parallel sessions put several tabs on one folder, one per session, so the
-            // dedupe key has to include the session column.
-            let dedupeKey = key + "\t" + (entry.session ?? "")
-            guard !seen.contains(dedupeKey) else { continue }
-            seen.insert(dedupeKey)
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
 
             let tab = makeBlankTab()
             tab.remoteHost = location.host
@@ -7382,8 +7447,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         if discardingCurrent {
             for tab in oldTabs {
-                tab.session?.stop()
-                tab.session = nil
+                tab.stopAllSessions()
                 tab.webView.navigationDelegate = nil
                 tab.webView.removeFromSuperview()
             }
@@ -9466,7 +9530,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
     private func tabStatusTitle(_ tab: RpcTab) -> NSAttributedString {
         let (mark, color) = statusMark(for: tab)
-        let name = tabName(tab)
+        let name = tab.displayName
         let title = NSMutableAttributedString()
         if !mark.isEmpty {
             title.append(NSAttributedString(
@@ -9984,59 +10048,49 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     // MARK: - Tabs
 
     /// Marker shown before the tab name plus the color it should be drawn in.
-    /// Parallel mode: opens a session in its own tab, or activates the tab that already
-    /// shows it. `sessionPath == nil` starts a fresh session (the tab's pi creates it).
-    private func openSessionTab(sessionPath: String?) {
-        guard mode == .selfHost, let current = activeRpcTab, let directory = current.directory else {
+    /// Parallel sessions: show the session at `path` in the active tab. A session this
+    /// tab already holds keeps its child (and its running turn); one it has not seen
+    /// gets its own `pi --mode rpc --session` child, so the session being left keeps
+    /// running in the background.
+    private func openTabSession(_ path: String) {
+        guard mode == .selfHost,
+              let tab = activeRpcTab,
+              let directory = tab.directory else {
             statusLabel.stringValue = "NO FOLDER"
             statusLabel.textColor = .systemRed
             return
         }
-        let key = current.locationKey
-        if let path = sessionPath,
-           let existing = rpcTabs.first(where: {
-               $0.locationKey == key && $0.sessionFile == path
-           }) {
-            activateRpcTab(existing)
-            focusOverlay()
+        guard path != tab.sessionFile else { return }
+        if let slot = tab.slots.first(where: { $0.sessionFile == path }) {
+            debugLog(
+                "parallel session switch tab=\(tab.displayName) "
+                    + "session=\((path as NSString).lastPathComponent) (existing child)"
+            )
+            activateTabSlot(slot, in: tab)
             return
         }
-
-        saveActiveTabState()
-        let tab = makeBlankTab()
-        tab.remoteHost = current.remoteHost
-        tab.directory = directory
-        tab.sessionFile = sessionPath
-        tab.parallelSessions = current.parallelSessions
-        rpcTabs.append(tab)
-        activateRpcTab(tab)
-        startRpcSession(in: tab, directory: directory, resumeLatest: false)
+        let slot = RpcSessionSlot()
+        slot.sessionFile = path
+        tab.slots.append(slot)
         debugLog(
             "parallel session tab dir=\(directory.path) "
-                + "session=\((sessionPath as NSString?)?.lastPathComponent ?? "new")"
+                + "session=\((path as NSString).lastPathComponent)"
         )
-        focusOverlay()
+        activateTabSlot(slot, in: tab)
     }
 
-    /// Tab name; when several tabs share a folder (parallel sessions) the session name
-    /// or file id is appended so the strip can tell them apart.
-    private func tabName(_ tab: RpcTab) -> String {
-        let base = tab.displayName
-        let siblings = rpcTabs.filter { $0.locationKey == tab.locationKey }.count
-        guard siblings > 1 else { return base }
-        let label: String
-        if let name = tab.sessionName, !name.isEmpty {
-            label = name
-        } else if let file = tab.sessionFile {
-            label = String((file as NSString).lastPathComponent.prefix(18))
-        } else {
-            label = "new"
-        }
-        return "\(base) · \(label)"
+    /// Parallel sessions: a new conversation is a new slot in this tab with its own
+    /// child, so the session currently on screen keeps running.
+    private func startParallelSession() {
+        guard mode == .selfHost, let tab = activeRpcTab, tab.directory != nil else { return }
+        let slot = RpcSessionSlot()
+        tab.slots.append(slot)
+        debugLog("parallel session tab dir=\(tab.directory?.path ?? "") session=new")
+        activateTabSlot(slot, in: tab)
     }
 
     private func tabTitleParts(_ tab: RpcTab) -> (marker: String, name: String, color: NSColor?) {
-        let name = tabName(tab)
+        let name = tab.displayName
         if tab.isLaunching {
             return ("…", name, nil)
         }
@@ -10049,6 +10103,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         case .done:
             return ("✓", name, .systemGreen)
         case .idle:
+            // Parallel sessions: another session in this tab is running a turn in the
+            // background, so the tab strip still shows the tab as busy.
+            if tab.backgroundSlotProcessing {
+                return ("◐", name, Theme.accent)
+            }
             return ("", name, nil)
         }
     }
@@ -10213,7 +10272,12 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         for (index, info) in sessionInfos.enumerated() {
             let stamp = Self.sessionTimestamp(info.modified)
             let label = info.name ?? info.preview
-            let title = label.map { "\($0) · \(stamp)" } ?? stamp
+            var title = label.map { "\($0) · \(stamp)" } ?? stamp
+            // Parallel sessions: a session this tab already runs has its own pi, so
+            // mark it in the list (and say whether its turn is running).
+            let slot = activeRpcTab?.slots.first { $0.sessionFile == info.path }
+            let slotRunning = slot?.session?.isRunning == true
+            if slotRunning { title += "  ●" }
 
             sessionPopup.addItem(withTitle: title)
             guard let item = sessionPopup.lastItem else { continue }
@@ -10221,6 +10285,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             item.target = self
             item.action = #selector(sessionMenuItemSelected(_:))
             var tip = "\(info.path)\nLast activity \(stamp)"
+            if let slot, slotRunning {
+                tip += slot.status == .processing
+                    ? "\nParallel session: own pi, running a turn"
+                    : "\nParallel session: own pi, idle"
+            }
             // Sessions generated from a chat carry their Lark ids; showing them makes
             // the session traceable back to the message it came from.
             if let meta = imChats.sessionMeta(path: info.path) {
@@ -10238,8 +10307,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         sessionPopup.selectItem(at: selected)
         let running = activeRpcTab?.session?.isRunning == true
-        sessionPopup.isEnabled = running
-        newSessionButton.isEnabled = running
+        // Parallel sessions can switch to another session even when this one's child
+        // died, and always start a new one.
+        let parallel = activeRpcTab?.parallelSessions == true
+        sessionPopup.isEnabled = running || parallel
+        newSessionButton.isEnabled = running || parallel
 
         debugLog(
             "session menu key=\(activeRpcTab?.locationKey ?? "blank") "
@@ -10249,10 +10321,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     }
 
     @objc private func newSession() {
-        // Parallel mode: a new session is a new tab with its own pi, so the current
-        // tab's conversation keeps running.
+        // Parallel sessions: a new conversation gets its own pi in this tab, so the
+        // turn running in the current session keeps going.
         if parallelSessionsEnabled, mode == .selfHost, activeRpcTab?.directory != nil {
-            openSessionTab(sessionPath: nil)
+            startParallelSession()
             return
         }
         guard mode == .selfHost,
@@ -10279,11 +10351,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
     @objc private func sessionMenuItemSelected(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
-        // Parallel mode: the chosen session is (or becomes) its own tab with its own pi
-        // process, so the turn still running in this tab is untouched.
+        // Parallel sessions: every session has its own pi child in this tab, so the turn
+        // still running in the session being left is untouched.
         if parallelSessionsEnabled {
-            guard path != activeRpcTab?.sessionFile else { return }
-            openSessionTab(sessionPath: path)
+            openTabSession(path)
             return
         }
         guard let tab = activeRpcTab,
@@ -10323,8 +10394,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     }
 
     private func removeTab(_ tab: RpcTab) {
-        tab.session?.stop()
-        tab.session = nil
+        tab.stopAllSessions()
         tab.webView.navigationDelegate = nil
         tab.webView.removeFromSuperview()
         rpcTabs.removeAll { $0.id == tab.id }
@@ -10526,6 +10596,59 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             loadTabState(tab)
             clearAttachments()
         }
+        presentActiveTab(tab)
+
+        // Tabs restored from profiles.conf have a directory but no child yet, so
+        // start one the first time the tab is activated.
+        if tab.session == nil, tab.exitStatus == nil, let directory = tab.directory {
+            startRpcSession(in: tab, directory: directory, resumeLatest: true)
+        }
+
+        focusOverlay()
+        updateCommandPalette()
+
+        debugLog(
+            "rpc tab active dir=\(tab.directory?.path ?? "blank") "
+                + "host=\(tab.remoteHost?.display ?? "local")"
+        )
+    }
+
+    /// Parallel sessions: make `slot` the session on screen in `tab`. The session left
+    /// behind keeps its own child, so a running turn carries on in the background.
+    private func activateTabSlot(_ slot: RpcSessionSlot, in tab: RpcTab) {
+        guard tab.id == activeRpcTabID else {
+            tab.activeSlot = slot
+            return
+        }
+        let previous = tab.activeSlot
+        guard previous !== slot else { return }
+        saveActiveTabState()
+        tab.activeSlot = slot
+        loadTabState(tab)
+        clearAttachments()
+        // A slot that never got a session file (launch failed before get_state)
+        // would only be an empty entry in the strip; drop it once it is left.
+        if !previous.hasSession, tab.slots.count > 1 {
+            tab.slots.removeAll { $0 === previous }
+        }
+        presentActiveTab(tab)
+        if tab.session == nil, tab.exitStatus == nil, let directory = tab.directory {
+            startRpcSession(in: tab, directory: directory, resumeLatest: false)
+        }
+        focusOverlay()
+    }
+
+    /// Stops and removes every slot except the active one (folder change, teardown).
+    private func dropBackgroundSlots(in tab: RpcTab) {
+        for slot in tab.slots where slot !== tab.activeSlot {
+            slot.session?.stop()
+            slot.session = nil
+        }
+        tab.slots.removeAll { $0 !== tab.activeSlot }
+    }
+
+    /// Draws the chrome that mirrors the active tab's active session.
+    private func presentActiveTab(_ tab: RpcTab) {
         if let directory = tab.directory {
             activeDirectory = directory
         }
@@ -10596,17 +10719,6 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         layoutViews()
         renderMarkdown()
         keyTape.needsDisplay = true
-
-        // Tabs restored from tabs.conf have a directory but no child yet, so
-        // start one the first time the tab is activated.
-        if tab.session == nil, tab.exitStatus == nil, let directory = tab.directory {
-            startRpcSession(in: tab, directory: directory, resumeLatest: true)
-        }
-
-        focusOverlay()
-        updateCommandPalette()
-
-        debugLog("rpc tab active dir=\(directory?.path ?? "blank") host=\(tab.remoteHost?.display ?? "local")")
     }
 
     @objc func openNewTab() {
@@ -10823,12 +10935,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         switch mode {
         case .selfHost:
-            let blankActive = activeRpcTab.map {
-                $0.directory == nil && $0.session == nil
-            } ?? false
-            let keepBlankForNewSession = parallelSessionsEnabled && blankActive
-            if let existing = rpcTabs.first(where: { $0.locationKey == key }),
-               !keepBlankForNewSession {
+            if let existing = rpcTabs.first(where: { $0.locationKey == key }) {
                 if let blank = activeRpcTab,
                    blank.directory == nil,
                    blank.session == nil,
@@ -10854,6 +10961,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             }
 
             tab.remoteHost = remoteHost
+            // Parallel sessions kept for the old folder go with the folder change.
+            dropBackgroundSlots(in: tab)
             activateRpcTab(tab)
             startRpcSession(in: tab, directory: normalized)
 
@@ -11003,11 +11112,16 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
     private func handleRpcEvent(_ record: [String: Any], tabID: UUID, session: RpcSession) {
         guard let tab = rpcTab(withID: tabID),
-              tab.session === session,
+              let slot = tab.slot(for: session),
               let type = record["type"] as? String else { return }
 
-        let isActive = tab.id == activeRpcTabID
-        let previousStatus = tab.status
+        // Events can arrive from a background session too. Point the tab's forwarding
+        // properties at the slot that owns the session while its event is applied, so
+        // its state is updated without touching what the tab is showing.
+        let shownSlot = tab.activeSlot
+        let isActive = tab.id == activeRpcTabID && shownSlot === slot
+        let previousStatus = slot.status
+        if shownSlot !== slot { tab.activeSlot = slot }
 
         if type == "agent_start" || type == "agent_settled" {
             debugLog("rpc event tab=\(tabTitle(tab)) type=\(type)")
@@ -11077,7 +11191,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 if !finalText.isEmpty && !tab.responseExpanded && !tab.responseUserCollapsed {
                     tab.responseExpanded = true
                 }
-                renderTabResponse(tab)
+                if isActive { renderTabResponse(tab) }
             }
             notifyTurnFinished(profile: profileName(for: tab), tab: tab)
             debugLog(
@@ -11307,7 +11421,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                             if !tab.responseExpanded && !tab.responseUserCollapsed {
                                 tab.responseExpanded = true
                             }
-                            renderTabResponse(tab)
+                            if isActive { renderTabResponse(tab) }
                         }
                     }
                 }
@@ -11436,7 +11550,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                     if let file = data?["sessionFile"] as? String {
                         if tab.sessionFile != file {
                             tab.sessionFile = file
-                            saveOpenTabs()
+                            if isActive { saveOpenTabs() }
                             // A fresh remote session file appears after the RPC
                             // child starts; rescan so it is in the Sessions row
                             // too, not only in the "current" label.
@@ -11614,7 +11728,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                             layoutViews()
                             rebuildSessionMenu()
                         }
-                        refreshSessionRow()
+                        if isActive { refreshSessionRow() }
                     }
 
                 case "get_last_assistant_text":
@@ -11626,7 +11740,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                             if !tab.responseExpanded && !tab.responseUserCollapsed {
                                 tab.responseExpanded = true
                             }
-                            renderTabResponse(tab)
+                            if isActive { renderTabResponse(tab) }
                         }
                         if isActive {
                             responseText = tab.responseText
@@ -11660,7 +11774,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                                 tab.responseExpanded = true
                             }
                         }
-                        renderTabResponse(tab)
+                        if isActive { renderTabResponse(tab) }
                         if isActive {
                             sessionQueries = tab.queries
                             selectedQueryID = tab.selectedQueryID
@@ -11790,7 +11904,6 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                     + "after=\(intValue(result?["estimatedTokensAfter"]) ?? -1) "
                     + "aborted=\(record["aborted"] as? Bool == true)"
             )
-            guard isActive else { break }
             if let result {
                 // `contextUsage.tokens` is null until the next assistant response, so the
                 // meter is seeded from the post-compaction estimate instead of reading `—`
@@ -11799,29 +11912,35 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 if let after, after > 0 { tab.contextTokens = after }
                 tab.compactedBefore = intValue(result["tokensBefore"])
                 tab.compactedAfter = after
-                flashStatus(
-                    compactionMessage(
-                        before: tab.compactedBefore,
-                        after: after,
-                        reason: reason
-                    ),
-                    tone: .ok
-                )
-            } else if record["aborted"] as? Bool == true {
+                if isActive {
+                    flashStatus(
+                        compactionMessage(
+                            before: tab.compactedBefore,
+                            after: after,
+                            reason: reason
+                        ),
+                        tone: .ok
+                    )
+                }
+            } else if isActive && record["aborted"] as? Bool == true {
                 flashStatus("COMPACT CANCELLED", tone: .warn)
-            } else {
+            } else if isActive {
                 flashStatus("COMPACT ERROR", tone: .bad)
             }
-            updateFooter()
-            // The send pill goes back to Send now that a prompt is allowed again.
-            updateSendButton()
+            if isActive {
+                updateFooter()
+                // The send pill goes back to Send now that a prompt is allowed again.
+                updateSendButton()
+            }
 
         case "extension_ui_request":
-            handleRpcExtensionRequest(record, tabID: tabID)
+            handleRpcExtensionRequest(record, tabID: tabID, session: session)
 
         default:
             break
         }
+
+        tab.activeSlot = shownSlot
 
         if isActive {
             responseText = tab.responseText
@@ -11844,23 +11963,34 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             if tab.status != previousStatus {
                 rebuildTabBar()
             }
-        } else if tab.status != previousStatus {
-            rebuildTabBar()
+            updateFooter()
+            updateStatusItem()
+        } else if type == "agent_start" || type == "agent_settled" || type == "response"
+            || type == "extension_ui_request" {
+            // One line per turn milestone for a background session; delta events would
+            // flood the log and change nothing on screen.
+            debugLog(
+                "rpc background tab=\(tab.displayName) type=\(type) "
+                    + "status=\(slot.status == .processing ? "processing" : slot.status == .done ? "done" : "idle")"
+            )
         }
-        updateFooter()
-        updateStatusItem()
     }
 
     private func handleRpcExit(tabID: UUID, session: RpcSession, status: Int32) {
         guard let tab = rpcTab(withID: tabID),
-              tab.session === session else { return }
+              let slot = tab.slot(for: session) else { return }
+
+        let shownSlot = tab.activeSlot
+        let isActive = tab.id == activeRpcTabID && shownSlot === slot
+        if shownSlot !== slot { tab.activeSlot = slot }
+        defer { tab.activeSlot = shownSlot }
 
         tab.session = nil
         tab.status = .idle
         tab.exitStatus = status
         tab.reloadPending = false
 
-        if tab.id == activeRpcTabID {
+        if isActive {
             keyTape.agentStatus = .idle
             keyTape.needsDisplay = true
             if tab.isRemote {
@@ -11888,12 +12018,21 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             }
         }
 
-        rebuildTabBar()
-        rebuildDirectoryMenu()
-        updateStatusItem()
+        if isActive {
+            rebuildTabBar()
+            rebuildDirectoryMenu()
+            updateStatusItem()
+        }
+        debugLog(
+            "rpc exit tab=\(tabTitle(tab)) status=\(status) active=\(isActive)"
+        )
     }
 
-    private func handleRpcExtensionRequest(_ request: [String: Any], tabID: UUID) {
+    private func handleRpcExtensionRequest(
+        _ request: [String: Any],
+        tabID: UUID,
+        session: RpcSession
+    ) {
         let method = request["method"] as? String ?? ""
         switch method {
         case "setTitle":
@@ -11910,7 +12049,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 }
             }
         case "confirm", "select", "input", "editor":
-            dialogQueue.append((tabID, request))
+            dialogQueue.append((tabID, session, request))
             showNextRpcDialog()
         default:
             break
@@ -11928,8 +12067,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
 
         let item = dialogQueue.removeFirst()
-        guard let tab = rpcTab(withID: item.tabID),
-              let session = tab.session else {
+        let session = item.session
+        guard let tab = rpcTab(withID: item.tabID), session.isRunning else {
             showNextRpcDialog()
             return
         }
@@ -12221,13 +12360,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
         injector?.closeAll()
         for tab in rpcTabs {
-            tab.session?.stop()
-            tab.session = nil
+            tab.stopAllSessions()
         }
         for runtime in profileRuntime.values {
             for tab in runtime.tabs {
-                tab.session?.stop()
-                tab.session = nil
+                tab.stopAllSessions()
             }
         }
         profileRuntime.removeAll()
