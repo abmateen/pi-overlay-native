@@ -13053,26 +13053,65 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
           lines.push(line("└", "┴", "┘", "─"));
           return '<pre class="table-box">' + lines.join("\\n") + "</pre>";
         }
-        function renderWithBoxTables(text) {
+        // Response text separates the reasoning transcript from the answer with
+        // `### Thinking` … `### Response`. Style every top-level block before that
+        // boundary as a thinking block so reasoning reads grey against the black
+        // answer, without wrapping the markdown in HTML (and without changing
+        // block margins: `.thinking-block` is `display: contents`).
+        function thinkingCut(fullText) {
+          if (!fullText || !fullText.startsWith("### Thinking\\n\\n")) return -1;
+          const marker = "\\n\\n---\\n\\n### Response";
+          const at = fullText.lastIndexOf(marker);
+          return at < 0 ? fullText.length : at + 2;
+        }
+        function lineStarts(text) {
+          const starts = [0];
+          for (let i = 0; i < text.length; i++) {
+            if (text.charCodeAt(i) === 10) starts.push(i + 1);
+          }
+          return starts;
+        }
+        function renderMarkdownSlice(text, sliceStart, fullText) {
           const env = {};
           const tokens = md.parse(text || "", env);
+          const starts = lineStarts(text);
+          const cut = thinkingCut(fullText);
           let out = "";
-          for (let i = 0; i < tokens.length; i++) {
-            if (tokens[i].type === "table_open") {
-              let depth = 0;
-              let j = i;
-              const group = [];
+          let i = 0;
+          while (i < tokens.length) {
+            let j = i;
+            let depth = 0;
+            const isTable = boxTables && tokens[i].type === "table_open";
+            if (isTable) {
               for (; j < tokens.length; j++) {
                 const t = tokens[j];
-                group.push(t);
                 if (t.type === "table_open") depth++;
-                if (t.type === "table_close") { depth--; if (!depth) break; }
+                if (t.type === "table_close") {
+                  depth--;
+                  if (!depth) { j++; break; }
+                }
               }
-              out += boxTableHTML(group);
-              i = j;
             } else {
-              out += md.renderer.render([tokens[i]], md.options, env);
+              // A top-level block: container tokens open at +1 and close at -1;
+              // leaf blocks (hr, fence, code_block) are one token with nesting 0.
+              do {
+                const t = tokens[j];
+                if (t.nesting === 1) depth++;
+                else if (t.nesting === -1) depth--;
+                j++;
+              } while (j < tokens.length && depth > 0);
             }
+            const group = tokens.slice(i, j);
+            const html = isTable
+              ? boxTableHTML(group)
+              : md.renderer.render(group, md.options, env);
+            const line = tokens[i].map ? tokens[i].map[0] : -1;
+            const inThinking = cut >= 0 && line >= 0 && line < starts.length
+              && sliceStart + starts[line] < cut;
+            out += inThinking
+              ? '<div class="thinking-block">' + html + "</div>"
+              : html;
+            i = j;
           }
           return out;
         }
@@ -13104,8 +13143,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let incFenceChar = "";
         let incFenceLen = 0;
 
-        function renderHTML(text) {
-          return boxTables ? renderWithBoxTables(text) : md.render(text);
+        function renderHTML(text, startOffset, fullText) {
+          return renderMarkdownSlice(text, startOffset, fullText);
         }
 
         // Appends rendered HTML as DOM nodes and returns the node count, so the
@@ -13192,8 +13231,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
           content.innerHTML = "";
           const boundary = scanBlockBoundaries(text, 0);
           incCommitted = boundary > 0 ? boundary : 0;
-          appendHTML(renderHTML(text.slice(0, incCommitted)));
-          incTailNodes = appendHTML(renderHTML(text.slice(incCommitted)));
+          appendHTML(renderHTML(text.slice(0, incCommitted), 0, text));
+          incTailNodes = appendHTML(
+            renderHTML(text.slice(incCommitted), incCommitted, text)
+          );
         }
 
         function renderIncrementalMarkdown(text) {
@@ -13203,12 +13244,14 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
           if (cut > incCommitted) {
             // New blocks settled: retire the tail and append them as stable.
             removeTailNodes();
-            appendHTML(renderHTML(text.slice(incCommitted, cut)));
+            appendHTML(renderHTML(text.slice(incCommitted, cut), incCommitted, text));
             incCommitted = cut;
           } else {
             removeTailNodes();
           }
-          incTailNodes = appendHTML(renderHTML(text.slice(incCommitted)));
+          incTailNodes = appendHTML(
+            renderHTML(text.slice(incCommitted), incCommitted, text)
+          );
           incLastText = text;
         }
 
@@ -13264,6 +13307,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     a { color: #000000; text-decoration: underline; }
     a:hover { text-decoration: underline; }
     hr { border: none; border-top: 1px solid #e8e8ee; margin: 1em 0; }
+    .thinking-block { display: contents; color: #6e6e78; }
+    #content .thinking-block,
+    #content .thinking-block :is(h1, h2, h3, h4, p, li, strong, em, a, code, pre, pre code, blockquote, th, td) { color: #6e6e78; }
+    #content .thinking-block li::marker { color: #8a8a94; }
     """
 
     /// Terminal-style answer: white background, black monospace text, with the pi
@@ -13303,6 +13350,12 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     table { border-collapse: collapse; width: 100%; margin: 0.6em 0; font-size: 12px; }
     th, td { border-bottom: 1px solid #d8d8de; padding: 5px 8px; text-align: left; vertical-align: top; }
     th { color: #000000; font-weight: 600; border-bottom: 1px solid #b8b8c0; }
+    .thinking-block { display: contents; color: #6e6e78; }
+    #content .thinking-block,
+    #content .thinking-block :is(h1, h2, h3, h4, p, li, strong, em, a, code, pre, pre code, blockquote, th, td) { color: #6e6e78; }
+    #content .thinking-block .br,
+    #content .thinking-block .hd { color: #8a8a94; }
+    #content .thinking-block li::marker { color: #8a8a94; }
     """
 
     /// Applies the current style to every response view. `didFinish` re-renders each
