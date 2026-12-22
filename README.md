@@ -80,13 +80,16 @@ the footer. The answer panel and its action row widen to a 6 pt inset instead of
     opens the picker immediately. `/model <name>` switches directly without the
     picker, text matches `provider/model`, the friendly name or the provider.
     `/model thinking [level]` is the reasoning variant.
+  - `/refresh-models` — rebuild the model catalogue. The **↻** button is hidden in
+    this layout, so this command and **⚙ → Model → Refresh Models** are the only
+    ways to pick up models added since pi started.
   - `/thinking [level]` — set (or cycle, with no argument) the reasoning effort,
     the same path as the 🧠 dropdown.
   - `/parallel` — toggle Parallel sessions for the active tab (self mode only;
     tty mode reports that it needs self mode).
   - `/new` — start a new session (self mode; in tty mode pi's own command runs).
-  `/session`, `/model`, `/thinking` and `/new` are self-mode only; in tty mode
-  they are typed into the terminal for pi's TUI.
+  `/session`, `/model`, `/thinking`, `/refresh-models` and `/new` are self-mode
+  only; in tty mode they are typed into the terminal for pi's TUI.
 
 ### Compact textbox mode
 
@@ -133,7 +136,9 @@ move it.
   child's snapshot, so the button restarts the child (resuming this tab's session
   file, so the conversation comes back) and then re-asks. A model added to the
   provider since launch appears after that, not before. The button spins while
-  the restart runs, and is refused while a turn or a compaction is in flight.
+  the restart runs, and is refused while a turn or a compaction is in flight. In
+  compact view the button is hidden: use **⚙ → Model → Refresh Models** or
+  `/refresh-models`.
 - `pi 42165` is the live RPC child PID for the active tab.
 - The menu-bar icon is just the π badge — no text next to it. The first-response
   clock lives in the window footer (see below); hovering the icon and the per-tab rows
@@ -201,7 +206,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **Ctrl + W** | Close the active tab |
 | **Cmd + 1…9** | Jump to the 1st…9th tab |
 | **Model dropdown** | Switch the active tab's model without restarting pi |
-| **↻ model refresh** | Fetch newly added models: restarts the active tab's pi child (resuming its session) because pi only re-reads provider catalogs at launch. Refused while busy |
+| **↻ model refresh** | Fetch newly added models: restarts the active tab's pi child (resuming its session) because pi only re-reads provider catalogs at launch. Refused while busy. Same action as `/refresh-models`, which is the path in compact view where the button is hidden |
 | **Reasoning dropdown** 🧠 | Set the thinking effort for the active tab's model; reads as a label when the model supports only `off` (see [Reasoning effort](#reasoning-effort)) |
 | **Sessions dropdown** | Resume a saved session from this folder in the active tab |
 | **Connect to Remote Host…** | Folder dropdown → run `pi --mode rpc` on another machine over SSH (see [Remote sessions](#remote-sessions-ssh)) |
@@ -220,7 +225,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **Parallel toggle next to ＋** | Sessions row, every self-mode profile: each session gets its own `pi` child in this tab, so switching sessions never interrupts a running turn. Saved per tab (`parallel` column in `profiles.conf`) |
 | **Response Style** | Menu-bar menu: `Classic (light)` or `Terminal (mono)` answer rendering (both white background, black text), saved to `ui.conf` |
 | **Compact View** | Menu-bar menu item: hide the status/folder/model row and the Sessions row, move folder/model/reasoning into the footer, and widen the answer panel; saved to `ui.conf`. Replace their controls with the **⚙** settings menu and `/session`, `/model`, `/thinking`, `/parallel` and `/new` |
-| **⚙ (settings)** | Top bar: configure **Session** (saved sessions, New Session, Parallel Sessions), **Model** (available models, Refresh Models) and **Thinking** (reasoning levels); works in compact view |
+| **⚙ (settings)** | Top bar: configure **Session** (saved sessions, New Session, Parallel Sessions), **Model** (available models, Refresh Models) and **Thinking** (reasoning levels); works in compact view, where `/session`, `/model`, `/thinking`, `/refresh-models`, `/parallel` and `/new` replace the hidden controls |
 | **Footer Lark pill** | IM profiles only: `● Lark 2/2 · 27 ev [Stop]` — channel event-stream state and a Start/Stop button for this profile's subscriptions (`lark-cli event consume`) |
 | **Menu-bar icon** | Pending/completed status across profiles (icon only; the timing stays in the footer, though the tooltip and tab rows report it). **Send Test Notification** (check that banners arrive), **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
 | **Tab strip** | Switch between independent RPC sessions; **＋** opens a new tab |
@@ -328,7 +333,8 @@ name, and it is hidden in compact mode.
 
 Typing `/` opens a small floating command list above the prompt card. For now
 it contains the discoverable **skills**, the **MCP** command, `/name`, `/reload`,
-`/trust`, `/compact`, `/session`, `/model`, `/thinking`, `/parallel`, and `/new`:
+`/trust`, `/compact`, `/session`, `/model`, `/refresh-models`, `/thinking`,
+`/parallel`, and `/new`:
 
 - `/skill` or `/skill:` lists the available `skill:name` commands; keep typing
   to filter.
@@ -357,7 +363,16 @@ it contains the discoverable **skills**, the **MCP** command, `/name`, `/reload`
   [Compact view](#compact-view) for arguments. `/session` and `/model` with no
   argument open their inline picker above the prompt card. In the palette,
   `/session` and `/model` also open their pickers immediately, as does typing a
-  space right after the command; `/new` and `/parallel` run at once.
+  space right after the command; `/new`, `/parallel` and `/refresh-models` run at
+  once.
+- `/refresh-models` (`/refreshmodels`) — run the model refresh through the same
+  code as the **↻** button and **⚙ → Model → Refresh Models**: it restarts the active
+  tab's pi child (resuming its session file, so the conversation comes back) because
+  `get_available_models` only answers from that child's launch-time snapshot, then
+  re-asks a few times for the new list. Refused while a turn or a compaction is in
+  flight (`BUSY — TRY AGAIN WHEN IDLE`), so run `/model` afterwards to pick the new
+  entry. Self mode only — in tty mode there is no overlay-owned child to restart, so
+  it reports that it needs self mode.
 - `/compact [instructions]` compacts the active tab's session with the RPC
   `compact` command, the same summary pi writes for auto-compaction. Optional
   text focuses the summary, e.g. `/compact focus on the parser changes`.

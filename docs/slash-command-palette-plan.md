@@ -86,6 +86,7 @@ Add a curated list that maps to things the overlay can actually do:
 | `/export [path]` | `export_html` with `NSSavePanel`; JSONL by copying the session file |
 | `/clone` | `clone` RPC |
 | `/resume` | focus/open the existing Sessions dropdown |
+| `/refresh-models` | existing `refreshModels()` — restart the RPC child and re-ask `get_available_models` |
 | `/quit` | close the overlay (with confirmation) — decide |
 
 Not implementable through RPC without new UI: `/settings`, `/login`,

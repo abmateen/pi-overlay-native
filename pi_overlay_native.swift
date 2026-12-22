@@ -817,6 +817,7 @@ struct PiCommand: Equatable {
         case selectModel
         case toggleParallel
         case startNewSession
+        case refreshModels
     }
 
     let name: String
@@ -914,6 +915,13 @@ struct PiCommand: Equatable {
         description: "Start a new session",
         source: "builtin",
         action: .startNewSession
+    )
+
+    static let refreshModels = PiCommand(
+        name: "refresh-models",
+        description: "Re-read pi's model catalogue (restarts pi, resumes this session)",
+        source: "builtin",
+        action: .refreshModels
     )
 }
 
@@ -14571,6 +14579,23 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         return true
     }
 
+    /// `/refresh-models`: the keyboard path for the **↻** button and the ⚙ model
+    /// menu, so compact view can refresh the catalogue without the header row.
+    /// It runs the same restart-and-re-ask as `refreshModels()`. pi reads provider
+    /// catalogues when its RPC child starts, so this is a restart, not a re-read;
+    /// tty mode has no child to restart and refuses.
+    private func handleRefreshModelsCommand(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed == "/refresh-models" || trimmed == "/refreshmodels" else { return false }
+        clearPromptInput()
+        guard mode == .selfHost else {
+            flashStatus("MODEL REFRESH NEEDS SELF MODE", tone: .warn)
+            return true
+        }
+        refreshModels()
+        return true
+    }
+
     /// `/thinking [level]`: same reasoning path as `/model thinking [level]`.
     private func handleThinkingCommand(_ text: String) -> Bool {
         guard mode == .selfHost else { return false }
@@ -14876,6 +14901,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if query.isEmpty || "model".hasPrefix(query) {
             candidates.append(.model)
         }
+        if query.isEmpty || "refresh-models".hasPrefix(query) || query == "refreshmodels" {
+            candidates.append(.refreshModels)
+        }
         if query.isEmpty || "parallel".hasPrefix(query) {
             candidates.append(.parallel)
         }
@@ -15036,10 +15064,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if command.action == .switchSession
             || command.action == .selectModel
             || command.action == .toggleParallel
-            || command.action == .startNewSession {
+            || command.action == .startNewSession
+            || command.action == .refreshModels {
             // Picking one of these commands runs it right away: `/model` and
-            // `/session` open their inline pickers, `/new` and `/parallel` act
-            // immediately.
+            // `/session` open their inline pickers, `/new`, `/parallel` and
+            // `/refresh-models` act immediately.
             keyTape.setText("/" + command.name)
             rawText = keyTape.text
             sendPrompt()
@@ -17141,6 +17170,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if handleCompactCommand(chunk) { return }
         if handleSessionCommand(chunk) { return }
         if handleModelCommand(chunk) { return }
+        if handleRefreshModelsCommand(chunk) { return }
         if handleThinkingCommand(chunk) { return }
         if handleParallelCommand(chunk) { return }
         if handleNewCommand(chunk) { return }
