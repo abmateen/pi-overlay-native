@@ -12993,10 +12993,19 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         function charWidth(cp) {
           if (cp === 0) return 0;
           if (cp < 32) return 0;
+          // Combining marks, variation selectors and joiners do not advance a cell.
+          if ((cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x1ab0 && cp <= 0x1aff)
+              || (cp >= 0x1dc0 && cp <= 0x1dff) || (cp >= 0x20d0 && cp <= 0x20ff)
+              || (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xfe20 && cp <= 0xfe2f)
+              || cp === 0x200b || cp === 0x200d) {
+            return 0;
+          }
           if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf)
               || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff)
               || (cp >= 0xfe30 && cp <= 0xfe4f) || (cp >= 0xff00 && cp <= 0xff60)
-              || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1faff)) {
+              || (cp >= 0xffe0 && cp <= 0xffe6)
+              || (cp >= 0x2600 && cp <= 0x27bf) || (cp >= 0x2b00 && cp <= 0x2bff)
+              || (cp >= 0x1f000 && cp <= 0x1faff)) {
             return 2;
           }
           return 1;
@@ -13098,7 +13107,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             for (let li = 0; li < height; li++) {
               let rowText = '<span class="br">│</span>';
               for (let ci = 0; ci < cols; ci++) {
-                rowText += " " + padCell(wrapped[ci][li] ?? "", widths[ci])
+                rowText += " " + escapeHTML(padCell(wrapped[ci][li] ?? "", widths[ci]))
                   + ' <span class="br">│</span>';
               }
               out.push(rowText);
