@@ -146,7 +146,7 @@ binary left by the old loose layout cannot shadow the installed app.
 `PI_OVERLAY_PREVIEW=/tmp/out.png ./pi-overlay-native --mode self` renders the window
 to PNG and exits; nothing is shown on screen and no pi child is spawned. Knobs:
 `PI_OVERLAY_PREVIEW_MIN`, `_RESPONSE`, `_PROCESSING`, `_COMPACT`, `_COMPACT_EXIT`,
-`_COMPACT_VIEW`, `_COMMANDS`, `_THINKING`, `_ERROR`, `_DUMP_HTML` (writes the generated page,
+`_COMPACT_VIEW`, `_COMMANDS`, `_THINKING`, `_MODEL_CHOOSER`, `_SESSION_CHOOSER`, `_ERROR`, `_DUMP_HTML` (writes the generated page,
 both styles, into the named directory so a headless harness can drive the real
 renderer in a real WKWebView — the preview PNG can't capture webview content).
 

@@ -65,15 +65,21 @@ the footer. The answer panel and its action row widen to a 6 pt inset instead of
   **New Session**, **Parallel Sessions** and **Refresh Models**.
 - The same actions remain available as slash commands (also listed in the
   command palette):
-  - `/session` (also `/sessions`) — open a **Choose session** sheet listing the
-    saved conversations with the current one checked and preselected; Return or
-    double-click switches, Esc cancels. `/session [n|name]` switches directly
-    without the sheet: `n` is the 1-based list position, text matches the name,
-    preview or file name. Parallel sessions open the session as its own child as
-    usual.
-  - `/model [name]` — switch the active tab's model; no argument cycles through
-    the available models, text matches `provider/model`, the friendly name or
-    the provider. `/model thinking [level]` is the reasoning variant.
+  - `/session` (also `/sessions`) — open an inline session picker above the
+    prompt card, listing the saved conversations with the current one checked
+    and preselected; type to filter, use arrows, Return or double-click to
+    switch, Esc cancels. Typing a space right after the command or picking it
+    from the command palette opens the picker immediately. `/session [n|name]`
+    switches directly without the picker: `n` is the 1-based list position, text
+    matches the name, preview or file name. Parallel sessions open the session
+    as its own child as usual.
+  - `/model [name]` — open an inline model picker above the prompt card,
+    listing the available models with the current one checked and preselected;
+    type to filter, use arrows, Return or double-click to switch, Esc cancels.
+    Typing a space right after the command or picking it from the command palette
+    opens the picker immediately. `/model <name>` switches directly without the
+    picker, text matches `provider/model`, the friendly name or the provider.
+    `/model thinking [level]` is the reasoning variant.
   - `/thinking [level]` — set (or cycle, with no argument) the reasoning effort,
     the same path as the 🧠 dropdown.
   - `/parallel` — toggle Parallel sessions for the active tab (self mode only;
@@ -348,10 +354,10 @@ it contains the discoverable **skills**, the **MCP** command, `/name`, `/reload`
   store lives on the other machine.
 - `/session` (or `/sessions`), `/model`, `/thinking`, `/parallel`, `/new` —
   the compact-view replacements for the hidden controls; see
-  [Compact view](#compact-view) for arguments. `/session` with no argument opens
-  the **Choose session** sheet; `/model` with no argument cycles. In the palette
-  `/new` and `/parallel` run at once; `/session` and `/model` insert a trailing
-  space for an optional argument.
+  [Compact view](#compact-view) for arguments. `/session` and `/model` with no
+  argument open their inline picker above the prompt card. In the palette,
+  `/session` and `/model` also open their pickers immediately, as does typing a
+  space right after the command; `/new` and `/parallel` run at once.
 - `/compact [instructions]` compacts the active tab's session with the RPC
   `compact` command, the same summary pi writes for auto-compaction. Optional
   text focuses the summary, e.g. `/compact focus on the parser changes`.

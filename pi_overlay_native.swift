@@ -897,7 +897,7 @@ struct PiCommand: Equatable {
 
     static let model = PiCommand(
         name: "model",
-        description: "Switch model (/model <name>, /model thinking <level>)",
+        description: "Choose a model (/model <name>, /model thinking <level>)",
         source: "builtin",
         action: .selectModel
     )
@@ -1111,7 +1111,9 @@ final class CommandPalettePanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        level = .floating
+        // The overlay window is itself .floating; the list must sit one level
+        // above it or ordering the main window front covers the palette/picker.
+        level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -1120,6 +1122,228 @@ final class CommandPalettePanel: NSPanel {
         isReleasedWhenClosed = false
         animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    }
+}
+
+/// One row in the inline model/session picker. The id is opaque to the view;
+/// the controller maps it back to the actual model or session on accept.
+struct InlinePickerRow {
+    let id: String
+    let title: String
+    let subtitle: String
+    let trailing: String
+    let isCurrent: Bool
+    let monospacedTitle: Bool
+}
+
+enum InlinePickerAction {
+    case model(provider: String, modelId: String)
+    case session(PiSessionInfo)
+}
+
+final class InlinePickerRowView: NSView {
+    override var isFlipped: Bool { true }
+
+    let row: InlinePickerRow
+    var isSelected = false {
+        didSet { if isSelected != oldValue { needsDisplay = true } }
+    }
+    var onAccept: ((InlinePickerRow) -> Void)?
+
+    init(row: InlinePickerRow) {
+        self.row = row
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        onAccept?(row)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isSelected {
+            Theme.accentSoft.setFill()
+            Theme.rounded(bounds.insetBy(dx: 2, dy: 1), 8).fill()
+        }
+
+        var trailingMinX = bounds.width - 10
+        if !row.trailing.isEmpty {
+            let badgeFont = Theme.font(9, .semibold)
+            let badgeAttrs: [NSAttributedString.Key: Any] = [
+                .font: badgeFont,
+                .foregroundColor: Theme.textSecondary,
+            ]
+            let badgeSize = (row.trailing as NSString).size(withAttributes: badgeAttrs)
+            let badgeWidth = badgeSize.width + 12
+            let badgeRect = NSRect(
+                x: bounds.width - badgeWidth - 10,
+                y: (bounds.height - 16) / 2,
+                width: badgeWidth,
+                height: 16
+            )
+            Theme.fieldAlt.setFill()
+            Theme.rounded(badgeRect, 8).fill()
+            (row.trailing as NSString).draw(
+                at: NSPoint(x: badgeRect.minX + 6, y: badgeRect.minY + 3),
+                withAttributes: badgeAttrs
+            )
+            trailingMinX = badgeRect.minX
+        }
+
+        let titleX: CGFloat = 28
+        if row.isCurrent {
+            let checkAttrs: [NSAttributedString.Key: Any] = [
+                .font: Theme.font(11, .semibold),
+                .foregroundColor: Theme.accent,
+            ]
+            ("\u{2713}" as NSString).draw(
+                in: NSRect(x: 10, y: 10, width: 16, height: 16),
+                withAttributes: checkAttrs
+            )
+        }
+
+        let titleParagraph = NSMutableParagraphStyle()
+        titleParagraph.lineBreakMode = .byTruncatingMiddle
+        let titleFont = row.monospacedTitle ? Theme.mono(11.5, .medium) : Theme.font(12, .medium)
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: titleFont,
+            .foregroundColor: Theme.text,
+            .paragraphStyle: titleParagraph,
+        ]
+        (row.title as NSString).draw(
+            in: NSRect(
+                x: titleX,
+                y: 6,
+                width: max(20, trailingMinX - titleX - 12),
+                height: 16
+            ),
+            withAttributes: titleAttrs
+        )
+
+        if !row.subtitle.isEmpty {
+            let subtitleParagraph = NSMutableParagraphStyle()
+            subtitleParagraph.lineBreakMode = .byTruncatingTail
+            let subtitleAttrs: [NSAttributedString.Key: Any] = [
+                .font: Theme.font(10.5, .regular),
+                .foregroundColor: Theme.textSecondary,
+                .paragraphStyle: subtitleParagraph,
+            ]
+            (row.subtitle as NSString).draw(
+                in: NSRect(
+                    x: titleX,
+                    y: 21,
+                    width: max(20, trailingMinX - titleX - 12),
+                    height: 14
+                ),
+                withAttributes: subtitleAttrs
+            )
+        }
+    }
+}
+
+/// Floating inline picker for `/model` and `/session`, shaped like the slash
+/// command palette above the prompt card. Supports click, arrows, Return,
+/// Esc and live filtering from the prompt text.
+final class InlinePickerView: NSView {
+    private let scrollView = NSScrollView()
+    private let document = CommandPaletteDocumentView()
+    private var rowViews: [InlinePickerRowView] = []
+    private(set) var rows: [InlinePickerRow] = []
+    private(set) var selectedIndex = 0
+    var onAccept: ((InlinePickerRow) -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    var preferredHeight: CGFloat {
+        min(320, CGFloat(max(1, rows.count)) * 38 + 12)
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.verticalScrollElasticity = .none
+        scrollView.documentView = document
+        addSubview(scrollView)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Theme.card.setFill()
+        Theme.rounded(bounds, 12).fill()
+        Theme.border.setStroke()
+        let border = Theme.rounded(bounds.insetBy(dx: 0.5, dy: 0.5), 12)
+        border.lineWidth = 1
+        border.stroke()
+
+        if rows.isEmpty {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .center
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: Theme.font(12, .regular),
+                .foregroundColor: Theme.textSecondary,
+                .paragraphStyle: paragraph,
+            ]
+            ("No matches" as NSString).draw(
+                in: NSRect(x: 12, y: 15, width: bounds.width - 24, height: 18),
+                withAttributes: attrs
+            )
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        scrollView.frame = bounds.insetBy(dx: 6, dy: 6)
+        let width = max(10, scrollView.contentSize.width)
+        let height = max(scrollView.contentSize.height, CGFloat(rowViews.count) * 38)
+        document.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        for (index, row) in rowViews.enumerated() {
+            row.frame = NSRect(x: 0, y: CGFloat(index) * 38, width: width, height: 38)
+        }
+    }
+
+    func setRows(_ rows: [InlinePickerRow]) {
+        self.rows = rows
+        for row in rowViews { row.removeFromSuperview() }
+        rowViews = rows.map { row in
+            let view = InlinePickerRowView(row: row)
+            view.onAccept = { [weak self] selected in
+                self?.onAccept?(selected)
+            }
+            document.addSubview(view)
+            return view
+        }
+        selectedIndex = rows.firstIndex { $0.isCurrent } ?? 0
+        updateSelection()
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    func moveSelection(_ delta: Int) {
+        guard !rowViews.isEmpty else { return }
+        selectedIndex = (selectedIndex + delta + rowViews.count) % rowViews.count
+        updateSelection()
+    }
+
+    func selectedRow() -> InlinePickerRow? {
+        guard rows.indices.contains(selectedIndex) else { return nil }
+        return rows[selectedIndex]
+    }
+
+    private func updateSelection() {
+        for (index, row) in rowViews.enumerated() {
+            row.isSelected = index == selectedIndex
+        }
+        guard rowViews.indices.contains(selectedIndex) else { return }
+        rowViews[selectedIndex].scrollToVisible(rowViews[selectedIndex].bounds)
     }
 }
 
@@ -5236,182 +5460,6 @@ final class RemoteFolderBrowser: NSObject, NSTableViewDataSource, NSTableViewDel
 /// Sheet opened by `/session` for choosing a saved conversation without the
 /// header row's Sessions dropdown (notably in compact view). Enter/double-click
 /// switches, Esc cancels, and the current session is preselected and checked.
-final class SessionChooser: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
-    private let panel: NSPanel
-    private let tableView: FolderTableView
-    private let statusLabel: NSTextField
-    private let chooseButton: NSButton
-    private let sessions: [PiSessionInfo]
-    private let currentPath: String?
-    private var finished = false
-
-    var onChoose: ((PiSessionInfo) -> Void)?
-    var onCancel: (() -> Void)?
-
-    init(sessions: [PiSessionInfo], currentPath: String?) {
-        self.sessions = sessions
-        self.currentPath = currentPath
-
-        panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 440),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        panel.title = "Choose session"
-        panel.isFloatingPanel = true
-
-        tableView = FolderTableView(frame: .zero)
-        statusLabel = NSTextField(labelWithString: "")
-        chooseButton = NSButton(title: "Switch Session", target: nil, action: nil)
-
-        super.init()
-
-        panel.setContentSize(NSSize(width: 540, height: 440))
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 440))
-        content.autoresizingMask = [.width, .height]
-
-        let hint = NSTextField(labelWithString: "Double-click a session, or pick one and press Return")
-        hint.frame = NSRect(x: 16, y: 410, width: 508, height: 16)
-        hint.font = NSFont.systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
-        hint.autoresizingMask = [.width]
-        content.addSubview(hint)
-
-        let scroll = NSScrollView(frame: NSRect(x: 16, y: 70, width: 508, height: 330))
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        scroll.autoresizingMask = [.width, .height]
-
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("session"))
-        column.width = 480
-        column.resizingMask = .autoresizingMask
-        tableView.addTableColumn(column)
-        tableView.headerView = nil
-        tableView.rowHeight = 22
-        tableView.allowsEmptySelection = false
-        tableView.allowsMultipleSelection = false
-        tableView.dataSource = self
-        tableView.delegate = self
-        tableView.onDoubleClickRow = { [weak self] row in
-            self?.choose(row: row)
-        }
-        scroll.documentView = tableView
-        content.addSubview(scroll)
-
-        statusLabel.frame = NSRect(x: 16, y: 46, width: 508, height: 16)
-        statusLabel.font = NSFont.systemFont(ofSize: 10)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.lineBreakMode = .byTruncatingMiddle
-        statusLabel.autoresizingMask = [.width]
-        content.addSubview(statusLabel)
-
-        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancel))
-        cancel.bezelStyle = .rounded
-        cancel.keyEquivalent = "\u{1b}"
-        cancel.frame = NSRect(x: 348, y: 12, width: 82, height: 28)
-        cancel.autoresizingMask = [.minXMargin]
-        content.addSubview(cancel)
-
-        chooseButton.target = self
-        chooseButton.action = #selector(chooseSelected)
-        chooseButton.bezelStyle = .rounded
-        chooseButton.keyEquivalent = "\r"
-        chooseButton.frame = NSRect(x: 436, y: 12, width: 92, height: 28)
-        chooseButton.autoresizingMask = [.minXMargin]
-        content.addSubview(chooseButton)
-
-        panel.contentView = content
-        panel.delegate = self
-        panel.initialFirstResponder = tableView
-
-        let selected = sessions.firstIndex { $0.path == currentPath } ?? 0
-        if !sessions.isEmpty {
-            tableView.reloadData()
-            tableView.selectRowIndexes(IndexSet(integer: selected), byExtendingSelection: false)
-            tableView.scrollRowToVisible(selected)
-            statusLabel.stringValue = sessions[selected].path
-        }
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        guard !finished else { return }
-        finished = true
-        onCancel?()
-    }
-
-    func begin(for parent: NSWindow) {
-        parent.beginSheet(panel)
-        panel.makeFirstResponder(tableView)
-    }
-
-    // MARK: - Actions
-
-    @objc private func chooseSelected() {
-        choose(row: tableView.selectedRow)
-    }
-
-    private func choose(row: Int) {
-        guard !finished, sessions.indices.contains(row) else { return }
-        let info = sessions[row]
-        finish()
-        onChoose?(info)
-    }
-
-    @objc private func cancel() {
-        finish()
-        onCancel?()
-    }
-
-    private func finish() {
-        guard !finished else { return }
-        finished = true
-        panel.sheetParent?.endSheet(panel)
-        panel.orderOut(nil)
-    }
-
-    // MARK: - Table
-
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        sessions.count
-    }
-
-    func tableView(
-        _ tableView: NSTableView,
-        viewFor tableColumn: NSTableColumn?,
-        row: Int
-    ) -> NSView? {
-        let identifier = NSUserInterfaceItemIdentifier("session-cell")
-        let cell = tableView.makeView(withIdentifier: identifier, owner: self)
-            as? NSTextField
-            ?? {
-                let field = NSTextField(labelWithString: "")
-                field.identifier = identifier
-                field.font = NSFont.systemFont(ofSize: 12)
-                field.lineBreakMode = .byTruncatingTail
-                field.refusesFirstResponder = true
-                return field
-            }()
-        guard sessions.indices.contains(row) else { return cell }
-        let info = sessions[row]
-        let check = info.path == currentPath ? "\u{2713} " : ""
-        cell.stringValue = "\(check)\(info.displayLabel)  ·  \(info.timestampLabel)"
-        cell.textColor = .labelColor
-        return cell
-    }
-
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        let row = tableView.selectedRow
-        guard sessions.indices.contains(row) else {
-            statusLabel.stringValue = ""
-            chooseButton.isEnabled = false
-            return
-        }
-        statusLabel.stringValue = sessions[row].path
-        chooseButton.isEnabled = true
-    }
-}
-
 // ---------------------------------------------------------------------------
 // RPC session (self mode)
 // ---------------------------------------------------------------------------
@@ -6393,6 +6441,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     let thinkingButton: IconButton
     let commandPalette: CommandPaletteView
     let commandPalettePanel: CommandPalettePanel
+    let inlinePicker: InlinePickerView
+    let inlinePickerPanel: CommandPalettePanel
     let footerView: FooterView
 
     private var responseExpanded = false
@@ -6531,8 +6581,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     private var dialogVisible = false
     /// Kept while the remote folder sheet is up.
     private var remoteBrowser: RemoteFolderBrowser?
-    /// Kept while the `/session` chooser sheet is up.
-    private var sessionChooser: SessionChooser?
+    /// Rows behind the inline `/model` or `/session` picker, plus the id → action
+    /// map used when a row is accepted.
+    private var inlinePickerBaseRows: [InlinePickerRow] = []
+    private var inlinePickerActions: [String: InlinePickerAction] = [:]
     /// Kept while the New IM Profile sheet is up; its controls are the sheet's
     /// target/action pairs, so it has to outlive beginSheetModal()'s return.
     private var imProfileEditor: ImProfileEditor?
@@ -7183,6 +7235,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         commandPalette = CommandPaletteView(frame: .zero)
         commandPalettePanel = CommandPalettePanel()
         commandPalettePanel.contentView = commandPalette
+        inlinePicker = InlinePickerView(frame: .zero)
+        inlinePickerPanel = CommandPalettePanel()
+        inlinePickerPanel.contentView = inlinePicker
 
         responseWebView = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
         responseWebView.wantsLayer = true
@@ -7206,6 +7261,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         keyTape.controller = self
         commandPalette.onAccept = { [weak self] command in
             self?.acceptCommand(command)
+        }
+        inlinePicker.onAccept = { [weak self] row in
+            self?.acceptInlinePickerRow(row)
         }
         responseCopyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) {
             [weak self] event in
@@ -9997,6 +10055,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         uiStore.set("compact_view", to: enabled ? "1" : "0")
         debugLog("compact view=\(enabled ? "on" : "off")")
         hideCommandPalette()
+        hideInlinePicker()
         layoutViews()
         updateStatusItem()
         focusOverlay()
@@ -10465,17 +10524,33 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     }
 
     @objc private func modelSelected(_ sender: NSMenuItem) {
-        guard let ref = sender.representedObject as? ModelRef,
-              let tab = activeRpcTab,
-              let session = tab.session,
-              session.isRunning else { return }
+        guard let ref = sender.representedObject as? ModelRef else { return }
+        switchModel(provider: ref.provider, modelId: ref.modelId)
+    }
 
-        flashStatus("SWITCHING MODEL", tone: .warn)
-        session.setModel(provider: ref.provider, modelId: ref.modelId)
+    /// Applies a model switch to the active tab. Both the `/model` command and
+    /// the model menus funnel through here so the follow-up state reads stay in
+    /// sync with pi's clamped thinking level.
+    private func switchModel(provider: String, modelId: String) {
+        guard let tab = activeRpcTab,
+              let session = tab.session,
+              session.isRunning else {
+            flashStatus("NO PI SESSION", tone: .bad)
+            return
+        }
+        if let current = tab.currentModel,
+           (current["provider"] as? String) == provider,
+           (current["id"] as? String) == modelId {
+            flashStatus("ALREADY ON \(provider)/\(modelId)", tone: .warn)
+            focusOverlay()
+            return
+        }
+        session.setModel(provider: provider, modelId: modelId)
         // Levels are per model and pi clamps the current one to the new model, so
         // both numbers have to be re-read after a switch.
         session.requestState()
         session.requestThinkingLevels()
+        flashStatus("MODEL \(provider)/\(modelId)", tone: .ok)
         focusOverlay()
     }
 
@@ -11041,6 +11116,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     }
 
     private func activateRpcTab(_ tab: RpcTab) {
+        hideInlinePicker()
         if activeRpcTabID != tab.id {
             saveActiveTabState()
             activeRpcTabID = tab.id
@@ -11067,6 +11143,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// Parallel sessions: make `slot` the session on screen in `tab`. The session left
     /// behind keeps its own child, so a running turn carries on in the background.
     private func activateTabSlot(_ slot: RpcSessionSlot, in tab: RpcTab) {
+        hideInlinePicker()
         guard tab.id == activeRpcTabID else {
             tab.activeSlot = slot
             return
@@ -12836,6 +12913,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             self.responseCopyMonitor = nil
         }
         commandPalettePanel.orderOut(nil)
+        inlinePickerPanel.orderOut(nil)
         // Do not autosave the 96 pt compact frame for the next launch.
         if isCompact, let frame = compactRestoreFrame {
             isCompact = false
@@ -14298,9 +14376,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         tape.removeAll()
     }
 
-    /// `/session` (also accepted as `/sessions`) with no argument opens a chooser
-    /// sheet listing the saved conversations; `/session <n|name>` switches
-    /// directly without the sheet.
+    /// `/session` (also accepted as `/sessions`) with no argument opens the inline
+    /// session picker; `/session <n|name>` switches directly without it.
     private func handleSessionCommand(_ text: String) -> Bool {
         guard mode == .selfHost else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -14358,7 +14435,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         return true
     }
 
-    /// Presents the saved-session sheet used by `/session` with no arguments.
+    /// Presents the inline session picker used by `/session` with no arguments.
     private func presentSessionChooser() {
         guard mode == .selfHost, let tab = activeRpcTab else { return }
         guard !sessionInfos.isEmpty else {
@@ -14366,28 +14443,63 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             flashStatus("LOADING SESSIONS — TRY AGAIN", tone: .warn)
             return
         }
-        // A collapsed/tiny window cannot host a sheet cleanly.
         if isMinimized { toggleMinimize() }
-        let chooser = SessionChooser(sessions: sessionInfos, currentPath: tab.sessionFile)
-        chooser.onChoose = { [weak self] info in
-            guard let self else { return }
-            self.sessionChooser = nil
-            if self.switchToSavedSession(path: info.path) {
-                self.flashStatus("SESSION \(String(info.displayLabel.prefix(36)))", tone: .ok)
-            }
-            self.focusOverlay()
+        var actions: [String: InlinePickerAction] = [:]
+        let rows = sessionInfos.map { info in
+            let id = "session:" + info.path
+            actions[id] = .session(info)
+            return InlinePickerRow(
+                id: id,
+                title: info.displayLabel,
+                subtitle: info.path,
+                trailing: info.timestampLabel,
+                isCurrent: info.path == tab.sessionFile,
+                monospacedTitle: false
+            )
         }
-        chooser.onCancel = { [weak self] in
-            self?.sessionChooser = nil
-            self?.focusOverlay()
-            self?.showIdleStatus()
-        }
-        sessionChooser = chooser
-        chooser.begin(for: window)
+        showInlinePicker(rows: rows, actions: actions)
     }
 
-    /// `/model [name|thinking [level]]`: switches the active tab's model, or its
-    /// reasoning level. With no argument it cycles to the next available model.
+    /// Presents the inline model picker used by `/model` with no arguments.
+    private func presentModelChooser() {
+        guard mode == .selfHost, let tab = activeRpcTab else { return }
+        let models = tab.models ?? []
+        guard !models.isEmpty else {
+            tab.session?.requestModels()
+            flashStatus("LOADING MODELS — TRY AGAIN", tone: .warn)
+            return
+        }
+        if isMinimized { toggleMinimize() }
+        var actions: [String: InlinePickerAction] = [:]
+        let rows = models.compactMap { model -> InlinePickerRow? in
+            guard let provider = model["provider"] as? String,
+                  let modelId = model["id"] as? String else { return nil }
+            let id = "model:\(provider)/\(modelId)"
+            actions[id] = .model(provider: provider, modelId: modelId)
+            let context: String
+            if let window = intValue(model["contextWindow"]), window > 0 {
+                context = FooterView.tokenCount(window)
+            } else {
+                context = ""
+            }
+            return InlinePickerRow(
+                id: id,
+                title: "\(provider)/\(modelId)",
+                subtitle: modelFriendlyName(model) ?? "",
+                trailing: context,
+                isCurrent: isSameModel(model, tab.currentModel),
+                monospacedTitle: true
+            )
+        }
+        guard !rows.isEmpty else {
+            flashStatus("NO MODEL MATCH", tone: .bad)
+            return
+        }
+        showInlinePicker(rows: rows, actions: actions)
+    }
+
+    /// `/model [name|thinking [level]]`: opens the inline model picker with no
+    /// argument, or switches the active tab's model / reasoning level with one.
     private func handleModelCommand(_ text: String) -> Bool {
         guard mode == .selfHost else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -14421,8 +14533,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         let chosen: [String: Any]?
         if args.isEmpty {
-            let index = models.firstIndex { isSameModel($0, tab.currentModel) } ?? -1
-            chosen = models[(index + 1) % models.count]
+            presentModelChooser()
+            return true
         } else {
             let query = args.lowercased()
             let exact = models.first { model in
@@ -14446,17 +14558,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             flashStatus("NO MODEL MATCH", tone: .bad)
             return true
         }
-        guard !isSameModel(model, tab.currentModel) else {
-            flashStatus("ALREADY ON \(provider)/\(modelId)", tone: .warn)
-            return true
-        }
-        session.setModel(provider: provider, modelId: modelId)
-        // Levels are per model and pi clamps the current one to the new model, so
-        // both numbers have to be re-read after a switch.
-        session.requestState()
-        session.requestThinkingLevels()
-        flashStatus("MODEL \(provider)/\(modelId)", tone: .ok)
-        focusOverlay()
+        switchModel(provider: provider, modelId: modelId)
         return true
     }
 
@@ -14725,6 +14827,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         guard mode == .selfHost,
               !isMinimized,
               !isCompact,
+              !inlinePickerPanel.isVisible,
               let tab = activeRpcTab,
               !tab.commands.isEmpty,
               let token = slashToken(from: keyTape.text) else {
@@ -14785,8 +14888,65 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         commandPalettePanel.orderOut(nil)
     }
 
-    private func positionCommandPalette() {
-        guard window.contentView != nil else { return }
+    private func showInlinePicker(rows: [InlinePickerRow], actions: [String: InlinePickerAction]) {
+        guard mode == .selfHost, !isMinimized else { return }
+        hideCommandPalette()
+        inlinePickerBaseRows = rows
+        inlinePickerActions = actions
+        inlinePicker.setRows(rows)
+        focusOverlay()
+        positionInlinePicker()
+        inlinePickerPanel.orderFrontRegardless()
+        debugLog("inline picker show rows=\(rows.count)")
+    }
+
+    private func hideInlinePicker(clearText: Bool = true) {
+        let wasVisible = inlinePickerPanel.isVisible
+        inlinePickerPanel.orderOut(nil)
+        inlinePickerBaseRows = []
+        inlinePickerActions = [:]
+        if wasVisible {
+            debugLog("inline picker hide")
+        }
+        if clearText, wasVisible {
+            clearPromptInput()
+            focusOverlay()
+        }
+    }
+
+    private func updateInlinePickerFilter() {
+        guard inlinePickerPanel.isVisible else { return }
+        let query = keyTape.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rows: [InlinePickerRow]
+        if query.isEmpty {
+            rows = inlinePickerBaseRows
+        } else {
+            rows = inlinePickerBaseRows.filter { row in
+                row.title.lowercased().contains(query)
+                    || row.subtitle.lowercased().contains(query)
+                    || row.trailing.lowercased().contains(query)
+            }
+        }
+        inlinePicker.setRows(rows)
+        positionInlinePicker()
+    }
+
+    private func acceptInlinePickerRow(_ row: InlinePickerRow) {
+        guard let action = inlinePickerActions[row.id] else { return }
+        hideInlinePicker(clearText: true)
+        switch action {
+        case .model(let provider, let modelId):
+            switchModel(provider: provider, modelId: modelId)
+        case .session(let info):
+            if switchToSavedSession(path: info.path) {
+                flashStatus("SESSION \(String(info.displayLabel.prefix(36)))", tone: .ok)
+            }
+            focusOverlay()
+        }
+    }
+
+    private func floatingListFrame(preferredHeight: CGFloat) -> NSRect? {
+        guard window.contentView != nil else { return nil }
         let input = keyTape.convert(keyTape.bounds, to: nil)
         let screenRect = window.convertToScreen(input)
         let visible = (window.screen ?? NSScreen.main)?.visibleFrame
@@ -14794,7 +14954,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         var width = max(320, screenRect.width)
         if let visible { width = min(width, max(320, visible.width - 8)) }
 
-        var height = commandPalette.preferredHeight
+        var height = preferredHeight
         var originY = screenRect.maxY + 8
         if let visible {
             let available = max(120, visible.maxY - originY - 8)
@@ -14812,11 +14972,19 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             )
         }
 
-        commandPalettePanel.setFrame(
-            NSRect(x: originX, y: originY, width: width, height: height),
-            display: true
-        )
+        return NSRect(x: originX, y: originY, width: width, height: height)
+    }
+
+    private func positionCommandPalette() {
+        guard let frame = floatingListFrame(preferredHeight: commandPalette.preferredHeight) else { return }
+        commandPalettePanel.setFrame(frame, display: true)
         commandPalette.needsLayout = true
+    }
+
+    private func positionInlinePicker() {
+        guard let frame = floatingListFrame(preferredHeight: inlinePicker.preferredHeight) else { return }
+        inlinePickerPanel.setFrame(frame, display: true)
+        inlinePicker.needsLayout = true
     }
 
     private func acceptCommand(_ command: PiCommand) {
@@ -14860,18 +15028,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             || command.action == .selectModel
             || command.action == .toggleParallel
             || command.action == .startNewSession {
-            // `/new` and `/parallel` take no argument, so picking them runs at once;
-            // `/session` and `/model` insert their trailing space for an optional
-            // argument (Enter alone cycles).
-            let takesArgument = command.action == .switchSession || command.action == .selectModel
-            if token != command.name.lowercased(), takesArgument {
-                let newText = "/" + command.name + " "
-                keyTape.setText(newText)
-                rawText = newText
-                updateCommandPalette()
-                focusOverlay()
-                return
-            }
+            // Picking one of these commands runs it right away: `/model` and
+            // `/session` open their inline pickers, `/new` and `/parallel` act
+            // immediately.
             keyTape.setText("/" + command.name)
             rawText = keyTape.text
             sendPrompt()
@@ -15296,6 +15455,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     @objc func hideOverlay() {
         guard window.isVisible else { return }
         hideCommandPalette()
+        hideInlinePicker()
         window.orderOut(nil)
         debugLog("hidden; reopen from the menu-bar icon")
     }
@@ -15616,6 +15776,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     private func enterCompact() {
         guard !isCompact else { return }
         hideCommandPalette()
+        hideInlinePicker()
         if isMinimized { toggleMinimize() }
         restoreFromMaximized()
         if speech.isListening { stopVoice() }
@@ -15885,6 +16046,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if isCompact {
             hideCommandPalette()
             layoutCompact(width: width, height: height)
+            if inlinePickerPanel.isVisible {
+                if isMinimized {
+                    hideInlinePicker(clearText: false)
+                } else {
+                    positionInlinePicker()
+                }
+            }
             window.invalidateCursorRects(for: container)
             updateResponseButton()
             updateSendButton()
@@ -16257,6 +16425,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
                 positionCommandPalette()
             }
         }
+        if inlinePickerPanel.isVisible {
+            if isMinimized {
+                hideInlinePicker(clearText: false)
+            } else {
+                positionInlinePicker()
+            }
+        }
     }
 
     /// Dev-only: inject a prompt into the active tab (PI_OVERLAY_TEST_PROMPT).
@@ -16347,6 +16522,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             "provider": "ollama-cloud",
             "id": "deepseek-v4.1-flash",
             "name": "DeepSeek V4.1 Flash",
+            "contextWindow": 1000000,
         ]
         tab.models = [tab.currentModel!]
         tab.status = .done
@@ -16377,6 +16553,24 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         rpcTabs = [tab]
         activeRpcTabID = tab.id
         activeDirectory = tab.directory!
+        if ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_MODEL_CHOOSER"] == "1" {
+            tab.models = [
+                tab.currentModel!,
+                [
+                    "provider": "ollama-cloud",
+                    "id": "glm-5.3",
+                    "name": "GLM 5.3",
+                    "contextWindow": 131072,
+                ],
+                [
+                    "provider": "alibabacloud-token-plan",
+                    "id": "qwen3.8-max",
+                    "name": "Qwen3.8 Max",
+                    "contextWindow": 1000000,
+                ],
+            ]
+            presentModelChooser()
+        }
 
         let processing = ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_PROCESSING"] == "1"
         tab.status = processing ? .processing : .done
@@ -16393,6 +16587,30 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             preview: nil,
             modified: Date()
         )]
+        if ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_SESSION_CHOOSER"] == "1" {
+            sessionInfos = [
+                PiSessionInfo(
+                    path: "/preview/power-stage.jsonl",
+                    name: "Power stage review",
+                    preview: nil,
+                    modified: Date()
+                ),
+                PiSessionInfo(
+                    path: "/preview/parser-refactor.jsonl",
+                    name: "Parser refactor",
+                    preview: nil,
+                    modified: Date().addingTimeInterval(-3600)
+                ),
+                PiSessionInfo(
+                    path: "/preview/lark-thread.jsonl",
+                    name: "Lark thread · power supply",
+                    preview: nil,
+                    modified: Date().addingTimeInterval(-86400)
+                ),
+            ]
+            tab.sessionFile = "/preview/power-stage.jsonl"
+            presentSessionChooser()
+        }
         sessionQueries = tab.queries
         selectedQueryID = nil
 
@@ -16540,6 +16758,27 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         sessionPopup.isEnabled = true
         newSessionButton.isEnabled = true
 
+        let previewEnvironment = ProcessInfo.processInfo.environment
+        let previewPickerSuffix: String?
+        if previewEnvironment["PI_OVERLAY_PREVIEW_MODEL_CHOOSER"] == "1" {
+            previewPickerSuffix = ".model"
+        } else if previewEnvironment["PI_OVERLAY_PREVIEW_SESSION_CHOOSER"] == "1" {
+            previewPickerSuffix = ".session"
+        } else {
+            previewPickerSuffix = nil
+        }
+        if let previewPickerSuffix,
+           inlinePickerPanel.isVisible,
+           let content = inlinePickerPanel.contentView {
+            content.layoutSubtreeIfNeeded()
+            if let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+                content.cacheDisplay(in: content.bounds, to: rep)
+                if let data = rep.representation(using: .png, properties: [:]) {
+                    try? data.write(to: URL(fileURLWithPath: path + previewPickerSuffix + ".png"))
+                }
+            }
+        }
+
         guard let content = window.contentView,
               let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) else {
             return
@@ -16673,6 +16912,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if commandPalettePanel.isVisible {
             positionCommandPalette()
         }
+        if inlinePickerPanel.isVisible {
+            positionInlinePicker()
+        }
     }
 
     // MARK: - Prompt box key handling
@@ -16718,6 +16960,39 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
         if mods.contains(.command), handlePromptKeyEquivalent(event) { return true }
+
+        if inlinePickerPanel.isVisible,
+           !mods.contains(.command),
+           !mods.contains(.control),
+           !mods.contains(.option) {
+            switch event.keyCode {
+            case 126:                       // up
+                inlinePicker.moveSelection(-1)
+                return true
+            case 125:                       // down
+                inlinePicker.moveSelection(1)
+                return true
+            case 48:                        // tab
+                if let row = inlinePicker.selectedRow() {
+                    acceptInlinePickerRow(row)
+                }
+                return true
+            case 36, 76:                    // return / keypad enter
+                if mods.contains(.shift) {
+                    hideInlinePicker()
+                    return true
+                }
+                if let row = inlinePicker.selectedRow() {
+                    acceptInlinePickerRow(row)
+                }
+                return true
+            case 53:                        // escape
+                hideInlinePicker()
+                return true
+            default:
+                break
+            }
+        }
 
         if commandPalettePanel.isVisible,
            !mods.contains(.command),
@@ -16812,6 +17087,20 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// Called by the text box whenever the user edits the prompt.
     func promptTextChanged(_ text: String) {
         if rawText != text { rawText = text }
+        if inlinePickerPanel.isVisible {
+            updateInlinePickerFilter()
+            return
+        }
+        // Space after `/model` or `/session` is the shortcut for picking the
+        // command, so open the inline picker immediately instead of waiting for
+        // another Enter.
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mode == .selfHost,
+           text.last == " ",
+           (trimmed == "/model" || trimmed == "/session" || trimmed == "/sessions") {
+            sendPrompt()
+            return
+        }
         updateCommandPalette()
     }
 
@@ -16820,6 +17109,14 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     private func sendPrompt() {
         if speech.isListening {
             stopVoice()
+        }
+        if inlinePickerPanel.isVisible {
+            if let row = inlinePicker.selectedRow() {
+                acceptInlinePickerRow(row)
+            } else {
+                hideInlinePicker()
+            }
+            return
         }
 
         // The text view is authoritative for what the user typed.
