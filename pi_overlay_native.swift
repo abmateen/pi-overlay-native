@@ -78,7 +78,7 @@ enum FeatureFlags {
 
 /// Single source of truth for the overlay's look. The palette follows the
 /// light card design: white rounded card, lavender-free neutral surfaces,
-/// near-black input, purple accent.
+/// white input card, purple accent.
 enum Theme {
     static let card = NSColor(calibratedWhite: 1.0, alpha: 1)
     static let tabStrip = NSColor(calibratedWhite: 1.0, alpha: 1)
@@ -352,6 +352,13 @@ final class FooterView: NSView {
     var imStreamRunning = false
     var imStreamPaused = false
     var onImToggle: (() -> Void)?
+    /// Compact view: folder, model and reasoning moved down from the hidden
+    /// header row, drawn as one left cluster before the context meter.
+    var infoParts: [String] = []
+    /// Compact view: the hidden status pill's current message, drawn in place of
+    /// the info cluster while it is not the idle READY state.
+    var noticeText: String?
+    var noticeColor: NSColor = Theme.textSecondary
 
     private var imButtonRect: NSRect = .zero
     private var imTextRect: NSRect = .zero
@@ -391,6 +398,57 @@ final class FooterView: NSView {
         if used >= 0.85 { return Theme.bad }
         if used >= 0.70 { return Theme.warn }
         return Theme.accent
+    }
+
+    private static func truncated(
+        _ text: NSString,
+        to width: CGFloat,
+        attrs: [NSAttributedString.Key: Any]
+    ) -> NSString {
+        guard width > 0, text.size(withAttributes: attrs).width > width else { return text }
+        let ellipsis = "…" as NSString
+        let ellipsisWidth = ellipsis.size(withAttributes: attrs).width
+        guard width > ellipsisWidth else { return "" as NSString }
+        var cut = text as String
+        while !cut.isEmpty {
+            cut.removeLast()
+            let candidate = (cut + "…") as NSString
+            if candidate.size(withAttributes: attrs).width <= width { return candidate }
+        }
+        return ellipsis
+    }
+
+    /// Joins the compact-view info parts and shrinks the folder (the only part
+    /// with unbounded length) before the footer's numbers get pushed out.
+    private static func fittedInfo(
+        _ parts: [String],
+        maxWidth: CGFloat,
+        attrs: [NSAttributedString.Key: Any]
+    ) -> NSString {
+        let separator = "  ·  "
+        let separatorWidth = (separator as NSString).size(withAttributes: attrs).width
+        var kept = parts.filter { !$0.isEmpty }
+        guard !kept.isEmpty, maxWidth > 0 else { return "" }
+        func width(_ list: [String]) -> CGFloat {
+            var total: CGFloat = 0
+            for (index, part) in list.enumerated() {
+                if index > 0 { total += separatorWidth }
+                total += (part as NSString).size(withAttributes: attrs).width
+            }
+            return total
+        }
+        if width(kept) > maxWidth, kept.count > 1 {
+            let rest = width(kept) - (kept[0] as NSString).size(withAttributes: attrs).width
+                - separatorWidth
+            let room = max(0, maxWidth - rest)
+            kept[0] = truncated(kept[0] as NSString, to: room, attrs: attrs) as String
+        }
+        while kept.count > 1, width(kept) > maxWidth { kept.removeLast() }
+        return truncated(
+            kept.joined(separator: separator) as NSString,
+            to: maxWidth,
+            attrs: attrs
+        )
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -434,6 +492,26 @@ final class FooterView: NSView {
         // The rate stays pinned right; the first-token clock sits just left of it.
         let rightWidth = rateWidth + (firstWidth > 0 ? gap + firstWidth : 0)
 
+        // Compact view: folder/model/reasoning (or the hidden status pill's
+        // message) sit left of the meter, shrinking before the numbers do.
+        let infoAttrs: [NSAttributedString.Key: Any] = [
+            .font: Self.font,
+            .foregroundColor: noticeText != nil ? noticeColor : Theme.textSecondary,
+        ]
+        let infoMax = max(
+            0,
+            bounds.width - 2 * Self.inset - rightWidth - gap - contextWidth
+                - (savedWidth > 0 ? gap + savedWidth : 0) - gap - Self.meterWidth
+        )
+        let infoString: NSString
+        if let notice = noticeText {
+            infoString = Self.truncated(notice as NSString, to: infoMax, attrs: infoAttrs)
+        } else {
+            infoString = Self.fittedInfo(infoParts, maxWidth: infoMax, attrs: infoAttrs)
+        }
+        let infoWidth = infoString.size(withAttributes: infoAttrs).width
+        let infoGap: CGFloat = infoWidth > 0 ? gap : 0
+
         // IM stream status + its Start/Stop button, in the space between the left
         // cluster and the rate. Hidden when the window is too narrow for it.
         let imAttrs: [NSAttributedString.Key: Any] = [
@@ -457,11 +535,15 @@ final class FooterView: NSView {
         let imTotal = imWidth > 0 ? imDot + imGap + imWidth + 8 + imButtonWidth : 0
 
         // Drop the meter when the window is too narrow for meter + both texts.
-        let showMeter = bounds.width >= Self.inset + Self.meterWidth + gap
+        let showMeter = bounds.width >= Self.inset + infoWidth + infoGap + Self.meterWidth + gap
             + contextWidth + (savedWidth > 0 ? gap + savedWidth : 0) + 18 + rightWidth + Self.inset
         let textTop = (height - (Self.font.ascender - Self.font.descender)) / 2
 
         var x = Self.inset
+        if infoWidth > 0 {
+            infoString.draw(at: NSPoint(x: x, y: textTop), withAttributes: infoAttrs)
+            x += infoWidth + gap
+        }
         var imX = x + 0
         if showMeter {
             let track = NSRect(
@@ -731,6 +813,10 @@ struct PiCommand: Equatable {
         case reloadPi
         case trustProject
         case compactSession
+        case switchSession
+        case selectModel
+        case toggleParallel
+        case startNewSession
     }
 
     let name: String
@@ -800,6 +886,34 @@ struct PiCommand: Equatable {
         description: "Summarise older context to free the context window",
         source: "builtin",
         action: .compactSession
+    )
+
+    static let session = PiCommand(
+        name: "session",
+        description: "Choose a saved session to switch to (/session <n|name>)",
+        source: "builtin",
+        action: .switchSession
+    )
+
+    static let model = PiCommand(
+        name: "model",
+        description: "Switch model (/model <name>, /model thinking <level>)",
+        source: "builtin",
+        action: .selectModel
+    )
+
+    static let parallel = PiCommand(
+        name: "parallel",
+        description: "Toggle parallel sessions for this tab",
+        source: "builtin",
+        action: .toggleParallel
+    )
+
+    static let newSession = PiCommand(
+        name: "new",
+        description: "Start a new session",
+        source: "builtin",
+        action: .startNewSession
     )
 }
 
@@ -1330,8 +1444,6 @@ final class OverlayContainerView: NSView {
 
         let startFrame = window.frame
         let startMouse = NSEvent.mouseLocation
-        let minWidth = max(window.minSize.width, 240)
-        let minHeight = max(window.minSize.height, 150)
 
         let left = edge == .left || edge == .topLeft || edge == .bottomLeft
         let right = edge == .right || edge == .topRight || edge == .bottomRight
@@ -1340,6 +1452,12 @@ final class OverlayContainerView: NSView {
 
         while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
             if next.type == .leftMouseUp { break }
+
+            // Re-read the floors every event: minSize carries the response
+            // panel's room requirement, and a toggle mid-drag must clamp the
+            // rest of the drag to the new floor instead of a stale one.
+            let minWidth = max(window.minSize.width, 240)
+            let minHeight = max(window.minSize.height, 150)
 
             let mouse = NSEvent.mouseLocation
             let dx = mouse.x - startMouse.x
@@ -1370,12 +1488,21 @@ final class KeyTapeView: NSView, NSTextViewDelegate {
     }
 
     static let font = Theme.font(16, .regular)
-    /// Dark box, light text.
-    static let background = Theme.input
-    static let textColor = Theme.inputText
-    static let borderColor = Theme.inputBorder
-    static let placeholderColor = Theme.inputMuted
-    static let selectionColor = Theme.accent.withAlphaComponent(0.35)
+    /// Prompt card: white with the same hairline border as the response panel.
+    /// The capsule (`isCompact`) keeps its translucent dark styling.
+    static let background = Theme.card
+    static let textColor = Theme.text
+    static let borderColor = Theme.border
+    static let placeholderColor = Theme.textTertiary
+    static let selectionColor = Theme.accent.withAlphaComponent(0.28)
+
+    private var promptTextColor: NSColor { isCompact ? Theme.inputText : Self.textColor }
+    private var promptBorderColor: NSColor {
+        isCompact ? NSColor.white.withAlphaComponent(0.14) : Self.borderColor
+    }
+    private var promptPlaceholderColor: NSColor {
+        isCompact ? NSColor.white.withAlphaComponent(0.55) : Self.placeholderColor
+    }
     static var paragraphStyle: NSParagraphStyle {
         let para = NSMutableParagraphStyle()
         para.lineBreakMode = .byWordWrapping
@@ -1409,6 +1536,7 @@ final class KeyTapeView: NSView, NSTextViewDelegate {
     var isCompact = false {
         didSet {
             guard isCompact != oldValue else { return }
+            applyTextAppearance()
             needsDisplay = true
             needsLayout = true
         }
@@ -1457,16 +1585,6 @@ final class KeyTapeView: NSView, NSTextViewDelegate {
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.widthTracksTextView = true
         textView.font = Self.font
-        textView.textColor = Self.textColor
-        textView.insertionPointColor = Theme.accent
-        textView.typingAttributes = [
-            .font: Self.font,
-            .foregroundColor: Self.textColor,
-        ]
-        textView.selectedTextAttributes = [
-            .backgroundColor: Self.selectionColor,
-            .foregroundColor: Self.textColor,
-        ]
         textView.defaultParagraphStyle = Self.paragraphStyle
         textView.smartInsertDeleteEnabled = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
@@ -1483,14 +1601,30 @@ final class KeyTapeView: NSView, NSTextViewDelegate {
 
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
-        // Dark scrollers to match the box, so the knob is visible on black.
-        scrollView.appearance = NSAppearance(named: .darkAqua)
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.verticalScrollElasticity = .none
         scrollView.horizontalScrollElasticity = .none
         scrollView.documentView = textView
         addSubview(scrollView)
+        applyTextAppearance()
+    }
+
+    /// Keeps the text view's colours and scroller in step with the card style:
+    /// dark text on the white card, light text on the compact capsule.
+    private func applyTextAppearance() {
+        let color = promptTextColor
+        textView.textColor = color
+        textView.insertionPointColor = Theme.accent
+        textView.typingAttributes = [
+            .font: Self.font,
+            .foregroundColor: color,
+        ]
+        textView.selectedTextAttributes = [
+            .backgroundColor: Self.selectionColor,
+            .foregroundColor: color,
+        ]
+        scrollView.appearance = NSAppearance(named: isCompact ? .darkAqua : .aqua)
     }
 
     /// Area inside the border that holds the text, above the bottom band.
@@ -1591,10 +1725,9 @@ final class KeyTapeView: NSView, NSTextViewDelegate {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        // Dark input card: large radius, near-black fill, hairline border.
+        // White input card matching the response panel; the capsule stays
+        // translucent dark so the text keeps contrast over the desktop.
         let radius = isCompact ? bounds.height / 2 : Theme.inputRadius
-        // In compact mode the capsule is translucent: the desktop shows
-        // through, while the text keeps enough contrast to stay readable.
         let fill = isCompact
             ? NSColor(calibratedWhite: 0.03, alpha: 0.30)
             : Self.background
@@ -1604,9 +1737,7 @@ final class KeyTapeView: NSView, NSTextViewDelegate {
         dirtyRect.fill()
         NSGraphicsContext.restoreGraphicsState()
 
-        let stroke = isCompact
-            ? NSColor.white.withAlphaComponent(0.14)
-            : Self.borderColor
+        let stroke = promptBorderColor
         stroke.setStroke()
         let border = Theme.rounded(
             bounds.insetBy(dx: 0.5, dy: 0.5),
@@ -1620,9 +1751,7 @@ final class KeyTapeView: NSView, NSTextViewDelegate {
             let area = textArea
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: Self.font,
-                .foregroundColor: isCompact
-                    ? NSColor.white.withAlphaComponent(0.55)
-                    : Self.placeholderColor,
+                .foregroundColor: promptPlaceholderColor,
                 .paragraphStyle: Self.paragraphStyle,
             ]
             NSGraphicsContext.saveGraphicsState()
@@ -1811,9 +1940,8 @@ final class DirectoryStore {
 enum ResponseStyle: String {
     /// The light document look (default).
     case classic
-    /// A dark, monospace, terminal-style look with a calm multi-colour palette, the way
-    /// the pi TUI renders an answer: coloured headings and markers, tinted inline code
-    /// and console blocks.
+    /// A light, monospace look with black text on white, the way the pi TUI's box
+    /// tables render: headings with a `#` prefix and Unicode box tables.
     case terminal
 }
 
@@ -3746,6 +3874,27 @@ struct PiSessionInfo {
     /// First user message, used as the list label when there is no name.
     let preview: String?
     let modified: Date
+
+    /// Label shown in the Sessions dropdown and the `/session` chooser.
+    var displayLabel: String {
+        let raw = name ?? preview ?? (path as NSString).lastPathComponent
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? (path as NSString).lastPathComponent : trimmed
+    }
+
+    /// Compact timestamp in the same format as the Sessions dropdown.
+    var timestampLabel: String {
+        let calendar = Calendar.current
+        let formatter = DateFormatter()
+        if calendar.isDateInToday(modified) {
+            formatter.dateFormat = "HH:mm"
+        } else if calendar.isDate(modified, equalTo: Date(), toGranularity: .year) {
+            formatter.dateFormat = "MMM d"
+        } else {
+            formatter.dateFormat = "MMM d, yyyy"
+        }
+        return formatter.string(from: modified)
+    }
 }
 
 /// Reads pi's on-disk session list for a working directory.
@@ -5084,6 +5233,185 @@ final class RemoteFolderBrowser: NSObject, NSTableViewDataSource, NSTableViewDel
     }
 }
 
+/// Sheet opened by `/session` for choosing a saved conversation without the
+/// header row's Sessions dropdown (notably in compact view). Enter/double-click
+/// switches, Esc cancels, and the current session is preselected and checked.
+final class SessionChooser: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+    private let panel: NSPanel
+    private let tableView: FolderTableView
+    private let statusLabel: NSTextField
+    private let chooseButton: NSButton
+    private let sessions: [PiSessionInfo]
+    private let currentPath: String?
+    private var finished = false
+
+    var onChoose: ((PiSessionInfo) -> Void)?
+    var onCancel: (() -> Void)?
+
+    init(sessions: [PiSessionInfo], currentPath: String?) {
+        self.sessions = sessions
+        self.currentPath = currentPath
+
+        panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 440),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "Choose session"
+        panel.isFloatingPanel = true
+
+        tableView = FolderTableView(frame: .zero)
+        statusLabel = NSTextField(labelWithString: "")
+        chooseButton = NSButton(title: "Switch Session", target: nil, action: nil)
+
+        super.init()
+
+        panel.setContentSize(NSSize(width: 540, height: 440))
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 440))
+        content.autoresizingMask = [.width, .height]
+
+        let hint = NSTextField(labelWithString: "Double-click a session, or pick one and press Return")
+        hint.frame = NSRect(x: 16, y: 410, width: 508, height: 16)
+        hint.font = NSFont.systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+        hint.autoresizingMask = [.width]
+        content.addSubview(hint)
+
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 70, width: 508, height: 330))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        scroll.autoresizingMask = [.width, .height]
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("session"))
+        column.width = 480
+        column.resizingMask = .autoresizingMask
+        tableView.addTableColumn(column)
+        tableView.headerView = nil
+        tableView.rowHeight = 22
+        tableView.allowsEmptySelection = false
+        tableView.allowsMultipleSelection = false
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.onDoubleClickRow = { [weak self] row in
+            self?.choose(row: row)
+        }
+        scroll.documentView = tableView
+        content.addSubview(scroll)
+
+        statusLabel.frame = NSRect(x: 16, y: 46, width: 508, height: 16)
+        statusLabel.font = NSFont.systemFont(ofSize: 10)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byTruncatingMiddle
+        statusLabel.autoresizingMask = [.width]
+        content.addSubview(statusLabel)
+
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancel))
+        cancel.bezelStyle = .rounded
+        cancel.keyEquivalent = "\u{1b}"
+        cancel.frame = NSRect(x: 348, y: 12, width: 82, height: 28)
+        cancel.autoresizingMask = [.minXMargin]
+        content.addSubview(cancel)
+
+        chooseButton.target = self
+        chooseButton.action = #selector(chooseSelected)
+        chooseButton.bezelStyle = .rounded
+        chooseButton.keyEquivalent = "\r"
+        chooseButton.frame = NSRect(x: 436, y: 12, width: 92, height: 28)
+        chooseButton.autoresizingMask = [.minXMargin]
+        content.addSubview(chooseButton)
+
+        panel.contentView = content
+        panel.delegate = self
+        panel.initialFirstResponder = tableView
+
+        let selected = sessions.firstIndex { $0.path == currentPath } ?? 0
+        if !sessions.isEmpty {
+            tableView.reloadData()
+            tableView.selectRowIndexes(IndexSet(integer: selected), byExtendingSelection: false)
+            tableView.scrollRowToVisible(selected)
+            statusLabel.stringValue = sessions[selected].path
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !finished else { return }
+        finished = true
+        onCancel?()
+    }
+
+    func begin(for parent: NSWindow) {
+        parent.beginSheet(panel)
+        panel.makeFirstResponder(tableView)
+    }
+
+    // MARK: - Actions
+
+    @objc private func chooseSelected() {
+        choose(row: tableView.selectedRow)
+    }
+
+    private func choose(row: Int) {
+        guard !finished, sessions.indices.contains(row) else { return }
+        let info = sessions[row]
+        finish()
+        onChoose?(info)
+    }
+
+    @objc private func cancel() {
+        finish()
+        onCancel?()
+    }
+
+    private func finish() {
+        guard !finished else { return }
+        finished = true
+        panel.sheetParent?.endSheet(panel)
+        panel.orderOut(nil)
+    }
+
+    // MARK: - Table
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        sessions.count
+    }
+
+    func tableView(
+        _ tableView: NSTableView,
+        viewFor tableColumn: NSTableColumn?,
+        row: Int
+    ) -> NSView? {
+        let identifier = NSUserInterfaceItemIdentifier("session-cell")
+        let cell = tableView.makeView(withIdentifier: identifier, owner: self)
+            as? NSTextField
+            ?? {
+                let field = NSTextField(labelWithString: "")
+                field.identifier = identifier
+                field.font = NSFont.systemFont(ofSize: 12)
+                field.lineBreakMode = .byTruncatingTail
+                field.refusesFirstResponder = true
+                return field
+            }()
+        guard sessions.indices.contains(row) else { return cell }
+        let info = sessions[row]
+        let check = info.path == currentPath ? "\u{2713} " : ""
+        cell.stringValue = "\(check)\(info.displayLabel)  ·  \(info.timestampLabel)"
+        cell.textColor = .labelColor
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        let row = tableView.selectedRow
+        guard sessions.indices.contains(row) else {
+            statusLabel.stringValue = ""
+            chooseButton.isEnabled = false
+            return
+        }
+        statusLabel.stringValue = sessions[row].path
+        chooseButton.isEnabled = true
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RPC session (self mode)
 // ---------------------------------------------------------------------------
@@ -6030,6 +6358,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     let attachmentChip: PillButton
     let closeButton: IconButton
     let minimizeButton: IconButton
+    let maximizeButton: IconButton
     let hideButton: IconButton
     let compactButton: IconButton
     let compactRestoreButton: IconButton
@@ -6038,6 +6367,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     let compactContextLabel: PillCaption
     let compactBackdrop: NSVisualEffectView
     let panelButton: IconButton
+    let settingsButton: IconButton
     let terminalButton: IconButton
     let topDivider: NSView
     let tabSeparator: NSView
@@ -6095,6 +6425,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// only readable from inside pi, so these arrive on the extension's event.
     private var eventThinkingLevel: String?
     private var eventThinkingLevels: [String] = []
+    /// tty mode's cwd and model reference, also sent on the extension's `usage`
+    /// event so the compact-view footer can show them without the header row.
+    private var eventCWD: String?
+    private var eventModel: String?
     /// Redraw the footer only when a displayed number actually changes, so a
     /// streamed turn does not repaint it on every token.
     private var footerSignature = ""
@@ -6197,6 +6531,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     private var dialogVisible = false
     /// Kept while the remote folder sheet is up.
     private var remoteBrowser: RemoteFolderBrowser?
+    /// Kept while the `/session` chooser sheet is up.
+    private var sessionChooser: SessionChooser?
     /// Kept while the New IM Profile sheet is up; its controls are the sheet's
     /// target/action pairs, so it has to outlive beginSheetModal()'s return.
     private var imProfileEditor: ImProfileEditor?
@@ -6236,6 +6572,15 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     var terminalInjector: AppleScriptInjector?
 
     private var isMinimized = false
+    /// Compact view: the folder/model row and the sessions row are hidden, their
+    /// info moves to the footer and /session, /model, /parallel and /new replace
+    /// the controls. Toggled from the menu-bar icon's menu and saved in ui.conf.
+    private var isCompactView = false
+    // Maximize bookkeeping: the frame to return to, and the exact rect we
+    // maximized to so a later user drag can clear the state.
+    private var isMaximized = false
+    private var preMaximizeFrame: NSRect?
+    private var maximizedRect: NSRect?
     /// Compact capsule mode: only the textbox (and a small restore button) is
     /// visible; the window background is transparent.
     private var isCompact = false
@@ -6628,6 +6973,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             tint: Theme.textSecondary,
             tooltip: "Toggle the Response panel"
         )
+        settingsButton = IconButton(
+            symbol: "gearshape",
+            size: 14,
+            tint: Theme.textSecondary,
+            tooltip: "Settings — session, model and reasoning"
+        )
+        settingsButton.setAccessibilityLabel("Settings")
         hideButton = IconButton(
             symbol: "eye.slash",
             size: 14,
@@ -6681,17 +7033,24 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             tint: Theme.textSecondary,
             tooltip: "Minimize to the tab strip (Cmd+M)"
         )
+        maximizeButton = IconButton(
+            symbol: "arrow.up.left.and.arrow.down.right",
+            size: 14,
+            tint: Theme.textSecondary,
+            tooltip: "Maximize the window"
+        )
         closeButton = IconButton(
             symbol: "xmark",
             size: 14,
             tint: Theme.textSecondary,
             tooltip: "Close overlay"
         )
-        for button in [terminalButton, panelButton, hideButton, compactButton, minimizeButton, closeButton] {
+        for button in [terminalButton, panelButton, settingsButton, hideButton, compactButton, minimizeButton, maximizeButton, closeButton] {
             container.addSubview(button)
         }
 
-        // Speak / image / attach buttons live inside the dark input card.
+        // Speak / image / attach buttons live inside the input card; the light
+        // styling is applied by updatePromptChrome() once the controller is set up.
         voiceButton = NSButton(title: "", target: nil, action: nil)
         voiceButton.isBordered = false
         voiceButton.wantsLayer = true
@@ -6841,6 +7200,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         super.init()
 
+        isCompactView = !isPreviewMode && uiStore.value("compact_view") == "1"
         footerView.onImToggle = { [weak self] in self?.toggleImEventStream() }
         window.delegate = self
         keyTape.controller = self
@@ -6867,7 +7227,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         voiceButton.target = self
         voiceButton.action = #selector(toggleVoice)
         voiceButton.sendAction(on: [.leftMouseDown])
-        updateVoiceButton(listening: false)
+        updatePromptChrome()
         imageButton.target = self
         imageButton.action = #selector(attachImage)
         attachButton.target = self
@@ -6886,6 +7246,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         compactHideButton.action = #selector(hideOverlay)
         panelButton.target = self
         panelButton.action = #selector(toggleResponse)
+        settingsButton.target = self
+        settingsButton.action = #selector(showSettingsMenu(_:))
         responseCopyButton.target = self
         responseCopyButton.action = #selector(copyResponse)
         responseDownloadButton.target = self
@@ -6898,7 +7260,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         minimizeButton.target = self
         minimizeButton.action = #selector(toggleMinimize)
         minimizeButton.sendAction(on: [.leftMouseDown])
+        maximizeButton.target = self
+        maximizeButton.action = #selector(toggleMaximize)
+        maximizeButton.sendAction(on: [.leftMouseDown])
         updateMinimizeButton()
+        updateMaximizeButton()
         hideButton.target = self
         hideButton.action = #selector(hideOverlay)
         hideButton.sendAction(on: [.leftMouseDown])
@@ -6958,6 +7324,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             guard let tab = activeRpcTab else {
                 statusLabel.stringValue = "READY"
                 statusLabel.textColor = .systemGreen
+                updateFooter()
                 return
             }
             if tab.isLaunching {
@@ -7006,6 +7373,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             statusLabel.stringValue = "READY"
             statusLabel.textColor = .systemGreen
         }
+        // Compact view mirrors this message in the footer where the status pill is hidden.
+        updateFooter()
     }
 
     /// Opens the terminal injector and starts a session when one is configured.
@@ -7032,13 +7401,41 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         keyTape.needsDisplay = true
     }
 
+    /// Icon tint for controls sitting on the prompt card: secondary grey on
+    /// the white card, light grey on the dark compact capsule.
+    private var promptIconTint: NSColor {
+        isCompact ? Theme.inputText : Theme.textSecondary
+    }
+
+    /// Restyles the controls inside the prompt card to match the card itself.
+    /// Called once at setup and whenever the capsule mode toggles.
+    private func updatePromptChrome() {
+        let light = !isCompact
+        voiceButton.layer?.borderColor = (light ? Theme.border : Theme.inputBorder).cgColor
+        voiceButton.layer?.backgroundColor = (light ? Theme.fieldAlt : Theme.inputRaised).cgColor
+        imageButton.hoverFill = light ? Theme.fieldAlt : Theme.inputRaised
+        attachButton.hoverFill = light ? Theme.fieldAlt : Theme.inputRaised
+        attachmentChip.fillColor = light ? Theme.fieldAlt : Theme.inputRaised
+        attachmentChip.textColor = light ? Theme.textSecondary : Theme.inputMuted
+        updateVoiceButton(listening: speech.isListening)
+        let iconTint = promptIconTint
+        imageButton.setSymbol(
+            pendingImages.isEmpty ? "photo" : "photo.fill",
+            size: 15,
+            tint: pendingImages.isEmpty ? iconTint : Theme.accent
+        )
+        attachButton.setSymbol("paperclip", size: 15, tint: iconTint)
+        updateSendButton()
+    }
+
     private func updateVoiceButton(listening: Bool) {
+        let tint = listening ? NSColor.systemRed : promptIconTint
         voiceButton.image = Theme.symbol(
             listening ? "waveform" : "mic.fill",
             size: 15,
-            color: listening ? .systemRed : Theme.inputText
+            color: tint
         )
-        voiceButton.contentTintColor = listening ? .systemRed : Theme.inputText
+        voiceButton.contentTintColor = tint
         voiceButton.toolTip = listening
             ? "Stop listening (Option+V)"
             : "Speak (Option+V)"
@@ -9385,6 +9782,17 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         show.target = self
         menu.addItem(show)
 
+        let compactView = NSMenuItem(
+            title: "Compact View",
+            action: #selector(statusToggleCompactView),
+            keyEquivalent: ""
+        )
+        compactView.target = self
+        compactView.state = isCompactView ? .on : .off
+        compactView.toolTip = "Hide the folder/model and session rows; "
+            + "/session, /model, /parallel and /new replace their controls"
+        menu.addItem(compactView)
+
         if mode == .selfHost {
             menu.addItem(.separator())
             let styleItem = NSMenuItem(
@@ -9395,7 +9803,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             let styleMenu = NSMenu()
             for style in [ResponseStyle.classic, .terminal] {
                 let item = NSMenuItem(
-                    title: style == .terminal ? "Terminal (dark, mono)" : "Classic (light)",
+                    title: style == .terminal ? "Terminal (mono)" : "Classic (light)",
                     action: #selector(responseStyleSelected(_:)),
                     keyEquivalent: ""
                 )
@@ -9576,6 +9984,21 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if isMinimized { toggleMinimize() }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        focusOverlay()
+    }
+
+    @objc private func statusToggleCompactView() {
+        setCompactView(!isCompactView)
+    }
+
+    private func setCompactView(_ enabled: Bool) {
+        guard isCompactView != enabled else { return }
+        isCompactView = enabled
+        uiStore.set("compact_view", to: enabled ? "1" : "0")
+        debugLog("compact view=\(enabled ? "on" : "off")")
+        hideCommandPalette()
+        layoutViews()
+        updateStatusItem()
         focusOverlay()
     }
 
@@ -9994,15 +10417,29 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
     @objc private func thinkingLevelSelected(_ sender: NSMenuItem) {
         guard let level = sender.representedObject as? String else { return }
+        setThinkingLevel(level)
+    }
 
+    /// Sets the reasoning level in self mode over RPC, or in tty mode by typing
+    /// pi's `/thinking` into the terminal. Shared by the dropdown and the
+    /// `/model thinking` and `/thinking` commands.
+    private func setThinkingLevel(_ level: String) {
         if isSelfMode {
             guard let tab = activeRpcTab, let session = tab.session, session.isRunning else {
                 flashStatus("NO PI SESSION", tone: .bad)
                 return
             }
+            if !tab.thinkingLevels.isEmpty, !tab.thinkingLevels.contains(level) {
+                flashStatus(
+                    "REASONING LEVELS: \(tab.thinkingLevels.joined(separator: " "))",
+                    tone: .warn
+                )
+                return
+            }
             tab.thinkingLevel = level
             rebuildThinkingMenu()
             session.setThinkingLevel(level)
+            session.requestState()
             flashStatus("REASONING \(level)", tone: .ok)
         } else {
             // tty mode has no command channel back into pi, so the level moves only
@@ -10033,8 +10470,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
               let session = tab.session,
               session.isRunning else { return }
 
-        statusLabel.stringValue = "SWITCHING MODEL"
-        statusLabel.textColor = .systemOrange
+        flashStatus("SWITCHING MODEL", tone: .warn)
         session.setModel(provider: ref.provider, modelId: ref.modelId)
         // Levels are per model and pi clamps the current one to the new model, so
         // both numbers have to be re-read after a switch.
@@ -10054,8 +10490,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         guard mode == .selfHost,
               let tab = activeRpcTab,
               let directory = tab.directory else {
-            statusLabel.stringValue = "NO FOLDER"
-            statusLabel.textColor = .systemRed
+            flashStatus("NO FOLDER", tone: .bad)
             return
         }
         guard path != tab.sessionFile else { return }
@@ -10323,58 +10758,76 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         // turn running in the current session keeps going.
         if parallelSessionsEnabled, mode == .selfHost, activeRpcTab?.directory != nil {
             startParallelSession()
+            flashStatus("STARTING NEW SESSION", tone: .warn)
+            focusOverlay()
             return
         }
         guard mode == .selfHost,
               let tab = activeRpcTab,
               let session = tab.session,
               session.isRunning else {
-            statusLabel.stringValue = "NO PI SESSION"
-            statusLabel.textColor = .systemRed
+            flashStatus("NO PI SESSION", tone: .bad)
             return
         }
         guard !session.isStreaming, !tab.isCompacting else {
-            statusLabel.stringValue = tab.isCompacting
-                ? "COMPACTING — CANNOT START NEW SESSION"
-                : "BUSY — CANNOT START NEW SESSION"
-            statusLabel.textColor = .systemOrange
+            flashStatus(
+                tab.isCompacting
+                    ? "COMPACTING — CANNOT START NEW SESSION"
+                    : "BUSY — CANNOT START NEW SESSION",
+                tone: .warn
+            )
             return
         }
 
         session.newSession()
-        statusLabel.stringValue = "STARTING NEW SESSION"
-        statusLabel.textColor = .systemOrange
+        flashStatus("STARTING NEW SESSION", tone: .warn)
         focusOverlay()
     }
 
     @objc private func sessionMenuItemSelected(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
+        _ = switchToSavedSession(path: path)
+    }
+
+    /// Selects a saved session in the active tab. Parallel sessions open the
+    /// session as its own child (so the session being left keeps running);
+    /// otherwise pi switches in process. Returns false when refused.
+    @discardableResult
+    private func switchToSavedSession(path: String) -> Bool {
+        guard let tab = activeRpcTab else { return false }
+        guard path != tab.sessionFile else {
+            flashStatus("ALREADY ON THAT SESSION", tone: .warn)
+            return false
+        }
         // Parallel sessions: every session has its own pi child in this tab, so the turn
         // still running in the session being left is untouched.
         if parallelSessionsEnabled {
+            guard tab.directory != nil else {
+                flashStatus("NO FOLDER", tone: .bad)
+                return false
+            }
             openTabSession(path)
-            return
+            return true
         }
-        guard let tab = activeRpcTab,
-              let session = tab.session,
-              session.isRunning else { return }
-
-        guard path != tab.sessionFile else { return }
-
+        guard let session = tab.session, session.isRunning else {
+            flashStatus("NO PI SESSION", tone: .bad)
+            return false
+        }
         // `switch_session` is an in-process RPC command, but pi aborts an in-flight
         // turn or compaction to take it, so both are refused here like `/reload`.
         guard !session.isStreaming, !tab.isCompacting else {
-            statusLabel.stringValue = tab.isCompacting
-                ? "COMPACTING — CANNOT SWITCH"
-                : "BUSY — CANNOT SWITCH"
-            statusLabel.textColor = .systemOrange
-            return
+            flashStatus(
+                tab.isCompacting ? "COMPACTING — CANNOT SWITCH" : "BUSY — CANNOT SWITCH",
+                tone: .warn
+            )
+            return false
         }
-
         statusLabel.stringValue = "SWITCHING SESSION"
         statusLabel.textColor = .systemOrange
+        updateFooter()
         session.switchToSession(path: path)
         focusOverlay()
+        return true
     }
 
     @objc private func selectTabButton(_ sender: NSButton) {
@@ -11101,6 +11554,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             layoutViews()
             statusLabel.stringValue = statusText
             statusLabel.textColor = isFinal ? .systemRed : .systemOrange
+            // Compact view mirrors the status pill in the footer.
+            updateFooter()
         }
 
         debugLog(
@@ -12622,7 +13077,143 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
           return out;
         }
 
+        // ---- Incremental streaming renderer ------------------------------
+        // Re-rendering the whole document every frame was O(n²) per turn: each
+        // ~80 ms frame re-parsed the entire response and rebuilt the whole DOM.
+        // Instead, settled blocks — everything up to the last blank-line
+        // boundary outside a fenced code block — are rendered once and appended,
+        // and only the trailing block the deltas can still mutate is re-rendered
+        // per frame. Cost per frame is now bounded by the current block, not the
+        // response length.
+        //
+        // Safety: text that does not *extend* the previous render (tab switch,
+        // query switch, a tool line inserted mid-text) falls through to a full
+        // re-render, and message_end / agent_settled re-render in full too — so
+        // a misjudged boundary self-heals by the end of the turn at the latest.
+        // The fence scanner approximates CommonMark (indented code spanning a
+        // blank line, fences nested in lists); the worst case is a cosmetically
+        // split block, never lost text. Known corner: a reference-style link
+        // definition separated from its usage by a blank line renders the usage
+        // as literal text, because each slice is rendered on its own.
+
+        let incLastText = null;    // text of the last render call, any path
+        let incCommitted = 0;      // chars of incLastText frozen into stable DOM
+        let incTailNodes = 0;      // DOM child nodes making up the uncommitted tail
+        let incScanPos = 0;        // scanner: end of last complete line consumed
+        let incInFence = false;    // scanner: inside a fenced code block?
+        let incFenceChar = "";
+        let incFenceLen = 0;
+
+        function renderHTML(text) {
+          return boxTables ? renderWithBoxTables(text) : md.render(text);
+        }
+
+        // Appends rendered HTML as DOM nodes and returns the node count, so the
+        // next frame can remove exactly the tail without touching committed
+        // blocks.
+        function appendHTML(html) {
+          const content = document.getElementById('content');
+          const tpl = document.createElement('template');
+          tpl.innerHTML = html;
+          const nodes = Array.from(tpl.content.childNodes);
+          for (const node of nodes) content.appendChild(node);
+          return nodes.length;
+        }
+
+        function removeTailNodes() {
+          const content = document.getElementById('content');
+          for (let i = 0; i < incTailNodes; i++) {
+            const last = content.lastChild;
+            if (last) content.removeChild(last);
+          }
+          incTailNodes = 0;
+        }
+
+        // Consumes complete lines from `from` (a trailing partial line waits for
+        // the next frame), tracks fenced-code state across frames, and returns
+        // the last safe block boundary found — the position just after a blank
+        // line outside a fence — or -1. Prefix and tail sliced at such a
+        // boundary start and end on block edges, so they render the same blocks
+        // the whole document would.
+        function scanBlockBoundaries(text, from) {
+          let pos = from;
+          let boundary = -1;
+          while (true) {
+            const nl = text.indexOf("\\n", pos);
+            if (nl < 0) break;
+            const line = text.slice(pos, nl);
+            let indent = 0;
+            while (indent < line.length && line[indent] === " " && indent < 3) indent++;
+            if (incInFence) {
+              // Closing fence: same char as the opener, at least as many, and
+              // nothing but whitespace after it.
+              let j = indent;
+              while (j < line.length && line[j] === incFenceChar) j++;
+              let k = j;
+              while (k < line.length && (line[k] === " " || line.charCodeAt(k) === 9)) k++;
+              if (j > indent && j - indent >= incFenceLen && k === line.length) incInFence = false;
+            } else {
+              const ch = indent < line.length ? line[indent] : "";
+              if (ch === "`" || ch === "~") {
+                let j = indent;
+                while (j < line.length && line[j] === ch) j++;
+                if (j - indent >= 3) {
+                  // A backtick fence's info string may not contain backticks;
+                  // with one, this line is not an opener.
+                  let opens = true;
+                  if (ch === "`") {
+                    for (let k = j; k < line.length; k++) {
+                      if (line[k] === "`") { opens = false; break; }
+                    }
+                  }
+                  if (opens) { incInFence = true; incFenceChar = ch; incFenceLen = j - indent; }
+                }
+              }
+            }
+            if (!incInFence && line.trim() === "") boundary = nl + 1;
+            pos = nl + 1;
+          }
+          incScanPos = pos;
+          return boundary;
+        }
+
+        // Full render: exact whole-text semantics, but the DOM is split at the
+        // last safe boundary so subsequent streaming frames can go incremental.
+        function renderFullMarkdown(text) {
+          const content = document.getElementById('content');
+          incLastText = text;
+          incCommitted = 0;
+          incTailNodes = 0;
+          incScanPos = 0;
+          incInFence = false;
+          incFenceChar = "";
+          incFenceLen = 0;
+          if (!md) { content.textContent = text; return; }
+          content.innerHTML = "";
+          const boundary = scanBlockBoundaries(text, 0);
+          incCommitted = boundary > 0 ? boundary : 0;
+          appendHTML(renderHTML(text.slice(0, incCommitted)));
+          incTailNodes = appendHTML(renderHTML(text.slice(incCommitted)));
+        }
+
+        function renderIncrementalMarkdown(text) {
+          const boundary = scanBlockBoundaries(text, incScanPos);
+          let cut = incCommitted;
+          if (boundary > cut) cut = boundary;
+          if (cut > incCommitted) {
+            // New blocks settled: retire the tail and append them as stable.
+            removeTailNodes();
+            appendHTML(renderHTML(text.slice(incCommitted, cut)));
+            incCommitted = cut;
+          } else {
+            removeTailNodes();
+          }
+          incTailNodes = appendHTML(renderHTML(text.slice(incCommitted)));
+          incLastText = text;
+        }
+
         window.renderMarkdown = function(text) {
+          text = text || '';
           const content = document.getElementById('content');
           const scroller = document.scrollingElement || document.documentElement;
           // Follow the stream only when the reader is already at the bottom;
@@ -12630,12 +13221,17 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
           // delta (and on every tool-line update), which read as broken layout.
           const atBottom = window.innerHeight + window.scrollY >= scroller.scrollHeight - 32;
           const previous = window.scrollY;
-          if (md) {
-            content.innerHTML = boxTables
-              ? renderWithBoxTables(text || '')
-              : md.render(text || '');
+          if (text === incLastText) {
+            // Redundant call (two events, no delta between): the DOM already
+            // shows this text; rebuilding it would only risk scroll jitter.
+            window.scrollTo(0, atBottom ? scroller.scrollHeight : previous);
+            return;
+          }
+          if (md && incLastText !== null && text.length > incLastText.length
+              && text.startsWith(incLastText)) {
+            renderIncrementalMarkdown(text);
           } else {
-            content.textContent = text || '';
+            renderFullMarkdown(text);
           }
           window.scrollTo(0, atBottom ? scroller.scrollHeight : previous);
         };
@@ -12645,13 +13241,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         """
     }
 
-    /// The default light document look.
+    /// The default light document look: white background, black text.
     private static let markdownClassicCSS = """
     :root { color-scheme: light; }
-    html, body { margin: 0; padding: 0; background: #fbfbfd; color: #18181b; }
+    html, body { margin: 0; padding: 0; background: #ffffff; color: #000000; }
     body { font: 13.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
     #content { padding: 16px 18px 20px; }
-    h1, h2, h3, h4 { margin: 0.8em 0 0.4em; line-height: 1.25; color: #101014; letter-spacing: -0.01em; }
+    h1, h2, h3, h4 { margin: 0.8em 0 0.4em; line-height: 1.25; color: #000000; letter-spacing: -0.01em; }
     h1 { font-size: 1.5em; }
     h2 { font-size: 1.28em; }
     h3 { font-size: 1.12em; }
@@ -12661,52 +13257,52 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     table { border-collapse: collapse; width: 100%; margin: 0.7em 0; font-size: 12.5px; }
     th, td { border: 1px solid #e4e4ea; padding: 6px 8px; text-align: left; vertical-align: top; }
     th { background: #f4f4f7; font-weight: 600; }
-    code { font-family: ui-monospace, Menlo, monospace; background: #f1f1f5; padding: 1.5px 5px; border-radius: 5px; }
-    pre { background: #0e0e12; color: #f2f2f5; padding: 12px 14px; border-radius: 10px; overflow: auto; }
+    code { font-family: ui-monospace, Menlo, monospace; background: #f1f1f5; color: #000000; padding: 1.5px 5px; border-radius: 5px; }
+    pre { background: #f4f4f7; color: #000000; padding: 12px 14px; border-radius: 10px; overflow: auto; }
     pre code { background: none; padding: 0; color: inherit; }
-    blockquote { margin: 0.7em 0; padding: 0.15em 0.9em; border-left: 3px solid #ddddE6; color: #5c5c66; }
-    a { color: #6b4eff; text-decoration: none; }
+    blockquote { margin: 0.7em 0; padding: 0.15em 0.9em; border-left: 3px solid #ddddE6; color: #333333; }
+    a { color: #000000; text-decoration: underline; }
     a:hover { text-decoration: underline; }
     hr { border: none; border-top: 1px solid #e8e8ee; margin: 1em 0; }
     """
 
-    /// Terminal-style answer: dark, monospace, soft multi-colour (pi TUI feel). Kept in
-    /// one block so the palette is easy to tune.
+    /// Terminal-style answer: white background, black monospace text, with the pi
+    /// TUI's box tables. Kept in one block so the palette is easy to tune.
     private static let markdownTerminalCSS = """
-    :root { color-scheme: dark; }
-    html, body { margin: 0; padding: 0; background: #0f1115; color: #cdd3de; }
+    :root { color-scheme: light; }
+    html, body { margin: 0; padding: 0; background: #ffffff; color: #000000; }
     body { font: 12.5px ui-monospace, "SF Mono", Menlo, monospace; }
     #content { padding: 14px 18px 18px; }
-    ::selection { background: #26344a; color: #eaf0fa; }
-    h1, h2, h3, h4 { margin: 0.75em 0 0.3em; line-height: 1.3; font-weight: 600; letter-spacing: 0; }
-    h1 { color: #b7dcff; font-size: 1.32em; }
-    h2 { color: #9ecbff; font-size: 1.18em; }
-    h3 { color: #c3a6ff; font-size: 1.06em; }
-    h4 { color: #8fd3c8; font-size: 1em; }
-    h1::before, h2::before { content: "# "; color: #4c7dd9; }
-    h3::before { content: "## "; color: #6d5bd0; }
+    ::selection { background: #dcd4ff; color: #000000; }
+    h1, h2, h3, h4 { margin: 0.75em 0 0.3em; line-height: 1.3; font-weight: 600; letter-spacing: 0; color: #000000; }
+    h1 { font-size: 1.32em; }
+    h2 { font-size: 1.18em; }
+    h3 { font-size: 1.06em; }
+    h4 { font-size: 1em; }
+    h1::before, h2::before { content: "# "; color: #555555; }
+    h3::before { content: "## "; color: #555555; }
     p { margin: 0.5em 0; line-height: 1.6; }
-    strong { color: #ffd48a; font-weight: 600; }
-    em { color: #a9b7cc; font-style: italic; }
-    a { color: #7aa2f7; text-decoration: none; }
+    strong { color: #000000; font-weight: 600; }
+    em { color: #333333; font-style: italic; }
+    a { color: #000000; text-decoration: underline; }
     a:hover { text-decoration: underline; }
     ul, ol { margin: 0.5em 0; padding-left: 1.4em; }
     li { margin: 0.16em 0; line-height: 1.55; }
-    ul > li::marker { color: #6ea8fe; }
-    ol > li::marker { color: #ffb86c; }
-    code { font-family: inherit; background: #171b23; color: #a6e3a1; padding: 1px 5px; border-radius: 4px; border: 1px solid #232a36; }
-    pre { background: #0b0e13; border: 1px solid #1f2632; border-left: 2px solid #4c7dd9; padding: 10px 12px; border-radius: 6px; overflow: auto; }
-    pre code { background: none; border: none; color: #d7deea; padding: 0; }
-    pre code.language-console, pre code.language-bash, pre code.language-sh { color: #b8c7e0; }
-    pre code.language-json { color: #c7d5f0; }
-    blockquote { margin: 0.6em 0; padding: 0.1em 0.9em; border-left: 2px solid #3a4252; color: #93a1b5; }
-    hr { border: none; border-top: 1px dashed #2a3140; margin: 0.9em 0; }
-    pre.table-box { background: transparent; border: none; padding: 0; margin: 0.6em 0; overflow-x: auto; color: #cdd3de; border-radius: 0; }
-    pre.table-box .br { color: #4c7dd9; }
-    pre.table-box .hd { color: #ffd48a; font-weight: 600; }
+    ul > li::marker { color: #555555; }
+    ol > li::marker { color: #555555; }
+    code { font-family: inherit; background: #f1f1f5; color: #000000; padding: 1px 5px; border-radius: 4px; border: 1px solid #e0e0e5; }
+    pre { background: #f5f5f7; border: 1px solid #e0e0e5; border-left: 2px solid #b8b8c0; padding: 10px 12px; border-radius: 6px; overflow: auto; color: #000000; }
+    pre code { background: none; border: none; color: #000000; padding: 0; }
+    pre code.language-console, pre code.language-bash, pre code.language-sh { color: #000000; }
+    pre code.language-json { color: #000000; }
+    blockquote { margin: 0.6em 0; padding: 0.1em 0.9em; border-left: 2px solid #cfcfd6; color: #333333; }
+    hr { border: none; border-top: 1px dashed #cfcfd6; margin: 0.9em 0; }
+    pre.table-box { background: transparent; border: none; padding: 0; margin: 0.6em 0; overflow-x: auto; color: #000000; border-radius: 0; }
+    pre.table-box .br { color: #555555; }
+    pre.table-box .hd { color: #000000; font-weight: 600; }
     table { border-collapse: collapse; width: 100%; margin: 0.6em 0; font-size: 12px; }
-    th, td { border-bottom: 1px solid #1c2230; padding: 5px 8px; text-align: left; vertical-align: top; }
-    th { color: #9ecbff; font-weight: 600; border-bottom: 1px solid #2a3140; }
+    th, td { border-bottom: 1px solid #d8d8de; padding: 5px 8px; text-align: left; vertical-align: top; }
+    th { color: #000000; font-weight: 600; border-bottom: 1px solid #b8b8c0; }
     """
 
     /// Applies the current style to every response view. `didFinish` re-renders each
@@ -12869,6 +13465,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             eventContextWindow = intValue(event["contextWindow"])
             eventTokensPerSecond = doubleValue(event["tokensPerSecond"])
             eventEstimatedTokensPerSecond = doubleValue(event["estimatedTokensPerSecond"])
+            if let cwd = event["cwd"] as? String { eventCWD = cwd }
+            if let model = event["model"] as? String { eventModel = model }
 
         case "compact":
             // tty mode cannot run compaction: the terminal did it. The event carries the
@@ -13014,6 +13612,20 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let firstToken = tab.map(Self.firstTokenLabel(for:)) ?? ""
         let waiting = tab.map { Self.firstTokenLabel(for: $0).hasPrefix("⏳") } ?? false
 
+        // Compact view hides the header row, so the folder, model and reasoning
+        // level move down here — replaced by the status pill's message whenever
+        // it has something to say (errors, busy notices, command feedback).
+        let compact = isCompactView && !isMinimized
+        var infoParts: [String] = []
+        if compact {
+            if let folder = compactFolderText() { infoParts.append(folder) }
+            if let model = compactModelText() { infoParts.append(model) }
+            if let thinking = compactThinkingText() { infoParts.append(thinking) }
+        }
+        let statusText = statusLabel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notice = compact && !statusText.isEmpty && statusText != "READY" ? statusText : nil
+        let noticeColor = statusLabel.textColor ?? Theme.textSecondary
+
         // Channel event stream state, IM profiles only: `Lark 2/2 · 27 ev`, with a
         // Start/Stop pill drawn next to it in the footer.
         var imText: String?
@@ -13040,7 +13652,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             }
         }
 
-        let signature = [
+        var signatureParts: [String] = [
             imText ?? "-",
             imRunning ? "run" : "idle",
             firstToken,
@@ -13051,7 +13663,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             estimated != nil ? "approx" : "exact",
             compactedFrom.map { String($0) } ?? "-",
             compactedTo.map { String($0) } ?? "-",
-        ].joined(separator: "|")
+        ]
+        signatureParts.append(compact ? "compact" : "full")
+        signatureParts.append(infoParts.joined(separator: "·"))
+        signatureParts.append(notice ?? "-")
+        let signature = signatureParts.joined(separator: "|")
         guard signature != footerSignature else { return }
         footerSignature = signature
 
@@ -13067,6 +13683,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         footerView.imStreamText = imText
         footerView.imStreamRunning = imRunning
         footerView.imStreamPaused = imPaused
+        footerView.infoParts = infoParts
+        footerView.noticeText = notice
+        if notice != nil { footerView.noticeColor = noticeColor }
 
         var tip = "Context usage, first-token time and output token rate"
         if let tokens, let window, window > 0 {
@@ -13104,6 +13723,33 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         }
         footerView.toolTip = tip
         footerView.needsDisplay = true
+    }
+
+    private func compactFolderText() -> String? {
+        if mode == .selfHost {
+            guard let tab = activeRpcTab, let directory = tab.directory else { return nil }
+            if let remote = tab.remoteHost {
+                return "☁ \(remote.display):\(directory.lastPathComponent)"
+            }
+            return "📁 \(directory.lastPathComponent)"
+        }
+        guard let cwd = eventCWD, !cwd.isEmpty else { return nil }
+        return "📁 \((cwd as NSString).lastPathComponent)"
+    }
+
+    private func compactModelText() -> String? {
+        if mode == .selfHost {
+            guard let model = activeRpcTab?.currentModel else { return nil }
+            return modelDisplayName(model)
+        }
+        guard let model = eventModel, !model.isEmpty else { return nil }
+        return model
+    }
+
+    private func compactThinkingText() -> String? {
+        let level = isSelfMode ? activeRpcTab?.thinkingLevel : eventThinkingLevel
+        guard let level, !level.isEmpty else { return nil }
+        return level
     }
 
     private func updateResponseButton() {
@@ -13591,6 +14237,227 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         return label
     }
 
+    // MARK: - Compact view commands (/session, /model, /parallel, /new)
+
+    private func clearPromptInput() {
+        keyTape.setText("")
+        rawText = ""
+        tape.removeAll()
+    }
+
+    /// `/session` (also accepted as `/sessions`) with no argument opens a chooser
+    /// sheet listing the saved conversations; `/session <n|name>` switches
+    /// directly without the sheet.
+    private func handleSessionCommand(_ text: String) -> Bool {
+        guard mode == .selfHost else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix: String
+        if trimmed == "/session" || trimmed == "/sessions" {
+            prefix = trimmed
+        } else if trimmed.hasPrefix("/session ") {
+            prefix = "/session"
+        } else if trimmed.hasPrefix("/sessions ") {
+            prefix = "/sessions"
+        } else {
+            return false
+        }
+        clearPromptInput()
+        let args = String(trimmed.dropFirst(prefix.count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !sessionInfos.isEmpty else {
+            if args.isEmpty {
+                refreshSessionRow()
+                flashStatus("LOADING SESSIONS — TRY AGAIN", tone: .warn)
+            } else {
+                flashStatus("NO SESSIONS YET", tone: .warn)
+            }
+            return true
+        }
+
+        if args.isEmpty {
+            presentSessionChooser()
+            return true
+        }
+
+        let current = activeRpcTab?.sessionFile
+        var chosen: PiSessionInfo?
+        if let number = Int(args), (1...sessionInfos.count).contains(number) {
+            chosen = sessionInfos[number - 1]
+        } else {
+            let query = args.lowercased()
+            chosen = sessionInfos.first { info in
+                info.displayLabel.lowercased().contains(query)
+                    || ((info.path as NSString).lastPathComponent.lowercased().contains(query))
+            }
+        }
+        guard let info = chosen else {
+            flashStatus("NO SESSION MATCH", tone: .bad)
+            return true
+        }
+        guard info.path != current else {
+            flashStatus("ALREADY ON THAT SESSION", tone: .warn)
+            return true
+        }
+        if switchToSavedSession(path: info.path) {
+            flashStatus("SESSION \(String(info.displayLabel.prefix(36)))", tone: .ok)
+        }
+        return true
+    }
+
+    /// Presents the saved-session sheet used by `/session` with no arguments.
+    private func presentSessionChooser() {
+        guard mode == .selfHost, let tab = activeRpcTab else { return }
+        guard !sessionInfos.isEmpty else {
+            refreshSessionRow()
+            flashStatus("LOADING SESSIONS — TRY AGAIN", tone: .warn)
+            return
+        }
+        // A collapsed/tiny window cannot host a sheet cleanly.
+        if isMinimized { toggleMinimize() }
+        let chooser = SessionChooser(sessions: sessionInfos, currentPath: tab.sessionFile)
+        chooser.onChoose = { [weak self] info in
+            guard let self else { return }
+            self.sessionChooser = nil
+            if self.switchToSavedSession(path: info.path) {
+                self.flashStatus("SESSION \(String(info.displayLabel.prefix(36)))", tone: .ok)
+            }
+            self.focusOverlay()
+        }
+        chooser.onCancel = { [weak self] in
+            self?.sessionChooser = nil
+            self?.focusOverlay()
+            self?.showIdleStatus()
+        }
+        sessionChooser = chooser
+        chooser.begin(for: window)
+    }
+
+    /// `/model [name|thinking [level]]`: switches the active tab's model, or its
+    /// reasoning level. With no argument it cycles to the next available model.
+    private func handleModelCommand(_ text: String) -> Bool {
+        guard mode == .selfHost else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == "/model" || trimmed.hasPrefix("/model ") else { return false }
+        clearPromptInput()
+        let args = String(trimmed.dropFirst("/model".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let tab = activeRpcTab, let session = tab.session, session.isRunning else {
+            flashStatus("NO PI SESSION", tone: .bad)
+            return true
+        }
+
+        let lower = args.lowercased()
+        if lower == "thinking" || lower.hasPrefix("thinking ") {
+            let level = String(args.dropFirst("thinking".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if level.isEmpty {
+                cycleThinkingLevel()
+            } else {
+                setThinkingLevel(level)
+            }
+            return true
+        }
+
+        let models = tab.models ?? []
+        guard !models.isEmpty else {
+            session.requestModels()
+            flashStatus("LOADING MODELS — TRY AGAIN", tone: .warn)
+            return true
+        }
+
+        let chosen: [String: Any]?
+        if args.isEmpty {
+            let index = models.firstIndex { isSameModel($0, tab.currentModel) } ?? -1
+            chosen = models[(index + 1) % models.count]
+        } else {
+            let query = args.lowercased()
+            let exact = models.first { model in
+                let provider = model["provider"] as? String ?? ""
+                let id = model["id"] as? String ?? ""
+                return "\(provider)/\(id)".lowercased() == query
+                    || modelFriendlyName(model)?.lowercased() == query
+            }
+            chosen = exact ?? models.first { model in
+                let provider = (model["provider"] as? String ?? "").lowercased()
+                let id = (model["id"] as? String ?? "").lowercased()
+                let friendly = (modelFriendlyName(model) ?? "").lowercased()
+                return "\(provider)/\(id)".contains(query)
+                    || friendly.contains(query)
+                    || provider.contains(query)
+            }
+        }
+        guard let model = chosen,
+              let provider = model["provider"] as? String,
+              let modelId = model["id"] as? String else {
+            flashStatus("NO MODEL MATCH", tone: .bad)
+            return true
+        }
+        guard !isSameModel(model, tab.currentModel) else {
+            flashStatus("ALREADY ON \(provider)/\(modelId)", tone: .warn)
+            return true
+        }
+        session.setModel(provider: provider, modelId: modelId)
+        // Levels are per model and pi clamps the current one to the new model, so
+        // both numbers have to be re-read after a switch.
+        session.requestState()
+        session.requestThinkingLevels()
+        flashStatus("MODEL \(provider)/\(modelId)", tone: .ok)
+        focusOverlay()
+        return true
+    }
+
+    /// `/thinking [level]`: same reasoning path as `/model thinking [level]`.
+    private func handleThinkingCommand(_ text: String) -> Bool {
+        guard mode == .selfHost else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == "/thinking" || trimmed.hasPrefix("/thinking ") else { return false }
+        clearPromptInput()
+        let level = String(trimmed.dropFirst("/thinking".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if level.isEmpty {
+            cycleThinkingLevel()
+        } else {
+            setThinkingLevel(level)
+        }
+        return true
+    }
+
+    private func cycleThinkingLevel() {
+        let levels = activeRpcTab?.thinkingLevels ?? []
+        guard !levels.isEmpty else {
+            flashStatus("NO REASONING LEVELS", tone: .bad)
+            return
+        }
+        let index = levels.firstIndex(of: activeRpcTab?.thinkingLevel ?? "") ?? -1
+        setThinkingLevel(levels[(index + 1) % levels.count])
+    }
+
+    /// `/parallel`: toggles per-tab parallel sessions (tty has no overlay-owned
+    /// sessions to split, so it only reports that).
+    private func handleParallelCommand(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == "/parallel" else { return false }
+        clearPromptInput()
+        guard mode == .selfHost else {
+            flashStatus("PARALLEL SESSIONS NEED SELF MODE", tone: .warn)
+            return true
+        }
+        toggleParallelSessions()
+        return true
+    }
+
+    /// `/new`: starts a fresh session (its own child when parallel is on). In tty
+    /// mode the line is left to pi's own /new command in the terminal.
+    private func handleNewCommand(_ text: String) -> Bool {
+        guard mode == .selfHost else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == "/new" else { return false }
+        clearPromptInput()
+        newSession()
+        return true
+    }
+
     /// `/trust`, `/untrust`: save a project-trust decision for the active tab's
     /// folder. RPC mode cannot show pi's interactive trust prompt, so without a
     /// saved decision the project's `.pi` settings, MCP servers, extensions, skills
@@ -13838,6 +14705,18 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if query.isEmpty || "compact".hasPrefix(query) {
             candidates.append(.compact)
         }
+        if query.isEmpty || "session".hasPrefix(query) || "sessions".hasPrefix(query) {
+            candidates.append(.session)
+        }
+        if query.isEmpty || "model".hasPrefix(query) {
+            candidates.append(.model)
+        }
+        if query.isEmpty || "parallel".hasPrefix(query) {
+            candidates.append(.parallel)
+        }
+        if query.isEmpty || "new".hasPrefix(query) {
+            candidates.append(.newSession)
+        }
 
         guard !candidates.isEmpty else {
             hideCommandPalette()
@@ -13924,6 +14803,27 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             compactActiveSession(instructions: nil)
             return
         }
+        if command.action == .switchSession
+            || command.action == .selectModel
+            || command.action == .toggleParallel
+            || command.action == .startNewSession {
+            // `/new` and `/parallel` take no argument, so picking them runs at once;
+            // `/session` and `/model` insert their trailing space for an optional
+            // argument (Enter alone cycles).
+            let takesArgument = command.action == .switchSession || command.action == .selectModel
+            if token != command.name.lowercased(), takesArgument {
+                let newText = "/" + command.name + " "
+                keyTape.setText(newText)
+                rawText = newText
+                updateCommandPalette()
+                focusOverlay()
+                return
+            }
+            keyTape.setText("/" + command.name)
+            rawText = keyTape.text
+            sendPrompt()
+            return
+        }
 
         if token == command.name.lowercased() {
             // The user already typed the exact command; execute it.
@@ -13993,8 +14893,9 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             sendButton.fillColor = NSColor(calibratedRed: 0.15, green: 0.39, blue: 0.92, alpha: 1)
             sendButton.textColor = .white
         } else {
-            sendButton.fillColor = Theme.inputRaised
-            sendButton.textColor = Theme.inputText
+            // White prompt card: the accent pill reads like the response actions.
+            sendButton.fillColor = Theme.accent
+            sendButton.textColor = Theme.accentText
         }
         sendButton.toolTip = processing
             ? "Cancel the running turn (Esc)"
@@ -14099,13 +15000,144 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let count = pendingImages.count
         attachmentChip.isHidden = count == 0
         if count == 0 {
-            imageButton.setSymbol("photo", size: 15, tint: Theme.inputText)
+            imageButton.setSymbol("photo", size: 15, tint: promptIconTint)
             attachmentChip.title = ""
         } else {
             imageButton.setSymbol("photo.fill", size: 15, tint: Theme.accent)
             attachmentChip.title = count == 1 ? "1 image  ×" : "\(count) images  ×"
         }
         layoutViews()
+    }
+
+    /// Gear in the top-bar cluster: one place for the controls compact view hides.
+    /// The menu is rebuilt on every click, so its labels and checkmarks follow the
+    /// active tab instead of going stale while a session or model changes.
+    @objc private func showSettingsMenu(_ sender: NSButton) {
+        guard mode == .selfHost else { return }
+        func shortLabel(_ text: String) -> String {
+            let trimmed = text
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.count <= 30 ? trimmed : String(trimmed.prefix(29)) + "…"
+        }
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        // Session: saved conversations plus the two actions that create/manage them.
+        let currentSession: String
+        if let info = sessionInfos.first(where: { $0.path == activeRpcTab?.sessionFile }) {
+            currentSession = info.displayLabel
+        } else if let file = activeRpcTab?.sessionFile {
+            currentSession = (file as NSString).lastPathComponent
+        } else {
+            currentSession = "New session"
+        }
+        let sessionItem = NSMenuItem(title: "Session — \(shortLabel(currentSession))", action: nil, keyEquivalent: "")
+        let sessionMenu = NSMenu(title: "Session")
+        if sessionInfos.isEmpty {
+            let empty = NSMenuItem(title: "No saved sessions", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            sessionMenu.addItem(empty)
+        } else {
+            let currentFile = activeRpcTab?.sessionFile
+            for info in sessionInfos {
+                let item = NSMenuItem(
+                    title: "\(info.displayLabel) · \(info.timestampLabel)",
+                    action: #selector(sessionMenuItemSelected(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = info.path
+                item.toolTip = info.path
+                if info.path == currentFile { item.state = .on }
+                sessionMenu.addItem(item)
+            }
+        }
+        sessionMenu.addItem(.separator())
+        let newItem = NSMenuItem(title: "New Session", action: #selector(newSession), keyEquivalent: "")
+        newItem.target = self
+        sessionMenu.addItem(newItem)
+        let parallelItem = NSMenuItem(
+            title: "Parallel Sessions",
+            action: #selector(toggleParallelSessions),
+            keyEquivalent: ""
+        )
+        parallelItem.target = self
+        parallelItem.state = activeRpcTab?.parallelSessions == true ? .on : .off
+        sessionMenu.addItem(parallelItem)
+        sessionItem.submenu = sessionMenu
+        menu.addItem(sessionItem)
+
+        // Model: pi's catalogue for this child, plus the same restart-to-refresh action.
+        let tab = activeRpcTab
+        let models = tab?.models ?? []
+        let currentModel = tab?.currentModel
+        let modelItem = NSMenuItem(
+            title: "Model — \(shortLabel(modelDisplayName(currentModel)))",
+            action: nil,
+            keyEquivalent: ""
+        )
+        let modelMenu = NSMenu(title: "Model")
+        let running = tab?.session?.isRunning == true && tab?.exitStatus == nil
+        if models.isEmpty {
+            let empty = NSMenuItem(title: "No models available", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            modelMenu.addItem(empty)
+        } else {
+            for model in models {
+                let provider = model["provider"] as? String ?? ""
+                let modelId = model["id"] as? String ?? ""
+                let label = "\(provider)/\(modelId)"
+                let ref = ModelRef(provider: provider, modelId: modelId, name: label)
+                let item = NSMenuItem(title: label, action: #selector(modelSelected(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = ref
+                item.isEnabled = running
+                if let friendly = modelFriendlyName(model) { item.toolTip = friendly }
+                if isSameModel(currentModel, model) { item.state = .on }
+                modelMenu.addItem(item)
+            }
+        }
+        modelMenu.addItem(.separator())
+        let refreshItem = NSMenuItem(title: "Refresh Models", action: #selector(refreshModels), keyEquivalent: "")
+        refreshItem.target = self
+        refreshItem.isEnabled = running
+        modelMenu.addItem(refreshItem)
+        modelItem.submenu = modelMenu
+        menu.addItem(modelItem)
+
+        // Thinking: pi owns the level list; show exactly what it reported.
+        let levels = tab?.thinkingLevels ?? []
+        let currentThinking = tab?.thinkingLevel
+        let thinkingItem = NSMenuItem(
+            title: "Thinking — \(shortLabel(currentThinking ?? "—"))",
+            action: nil,
+            keyEquivalent: ""
+        )
+        let thinkingMenu = NSMenu(title: "Thinking")
+        if levels.isEmpty {
+            let empty = NSMenuItem(title: "No reasoning levels", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            thinkingMenu.addItem(empty)
+        } else {
+            for level in levels {
+                let item = NSMenuItem(
+                    title: level,
+                    action: #selector(thinkingLevelSelected(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = level
+                item.isEnabled = running
+                if level == currentThinking { item.state = .on }
+                thinkingMenu.addItem(item)
+            }
+        }
+        thinkingItem.submenu = thinkingMenu
+        menu.addItem(thinkingItem)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
     @objc private func showDiagnosticsMenu(_ sender: NSButton) {
@@ -14199,6 +15231,8 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         case .warn: statusLabel.textColor = .systemOrange
         case .bad: statusLabel.textColor = .systemRed
         }
+        // Compact view hides the status pill; the footer shows this message instead.
+        updateFooter()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
             self?.showIdleStatus()
         }
@@ -14412,8 +15446,55 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         statusShowOverlay()
     }
 
+    /// Maximize to the screen's visible frame (menu bar and Dock excluded);
+    /// toggling again returns to the frame the window had before. The user
+    /// owns the window otherwise, so a drag while maximized clears the state
+    /// via the resize notification comparing against `maximizedRect`.
+    @objc func toggleMaximize() {
+        // Maximizing from the collapsed tab strip must expand the chrome too,
+        // otherwise the frame grows while every view stays hidden.
+        if isMinimized { toggleMinimize() }
+        if isMaximized {
+            restoreFromMaximized()
+        } else {
+            guard let target = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+            preMaximizeFrame = window.frame
+            maximizedRect = target
+            isMaximized = true
+            window.setFrame(target, display: true)
+        }
+        updateMaximizeButton()
+    }
+
+    private func restoreFromMaximized() {
+        guard isMaximized else { return }
+        isMaximized = false
+        maximizedRect = nil
+        if let frame = preMaximizeFrame { window.setFrame(frame, display: true) }
+        preMaximizeFrame = nil
+        updateMaximizeButton()
+    }
+
+    private func updateMaximizeButton() {
+        let symbol = isMaximized
+            ? "arrow.down.right.and.arrow.up.left"
+            : "arrow.up.left.and.arrow.down.right"
+        maximizeButton.setSymbol(symbol, size: 14, tint: Theme.textSecondary)
+        if maximizeButton.image == nil {
+            maximizeButton.title = isMaximized ? "❐" : "⤢"
+        } else {
+            maximizeButton.title = ""
+        }
+        maximizeButton.toolTip = isMaximized
+            ? "Restore the previous window size"
+            : "Maximize the window"
+        maximizeButton.setAccessibilityLabel(isMaximized ? "Restore window" : "Maximize window")
+    }
+
     @objc func toggleMinimize() {
         if isCompact { exitCompact() }
+        // expandedHeight must be recorded from the un-maximized frame.
+        restoreFromMaximized()
         isMinimized.toggle()
         window.minSize = isMinimized ? NSSize(width: 300, height: collapsedHeight) : baseMinSize
         if isMinimized {
@@ -14483,6 +15564,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         guard !isCompact else { return }
         hideCommandPalette()
         if isMinimized { toggleMinimize() }
+        restoreFromMaximized()
         if speech.isListening { stopVoice() }
 
         compactRestoreFrame = window.frame
@@ -14518,7 +15600,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         layoutViews()
         updateMinimizeButton()
-        updateSendButton()
+        updatePromptChrome()
         focusOverlay()
         debugLog("compact mode on")
     }
@@ -14545,7 +15627,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         layoutViews()
         updateMinimizeButton()
-        updateSendButton()
+        updatePromptChrome()
         focusOverlay()
         debugLog("compact mode off")
     }
@@ -14632,7 +15714,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             responseButton, responseDivider, queryPopup, thinkingButton, responseWebView,
             responseCopyButton, responseDownloadButton, responseExpandButton,
             footerView, terminalButton, panelButton, hideButton, compactButton,
-            minimizeButton, closeButton, topDivider,
+            minimizeButton, maximizeButton, closeButton, topDivider,
         ]
         for view in hiddenViews { view.isHidden = true }
         for tab in rpcTabs { tab.webView.isHidden = true }
@@ -14692,7 +15774,10 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// Height the key tape keeps while the response panel is open. Extra
     /// window height from scaling the overlay goes to the response panel
     /// instead of stretching the textbox.
-    private static let keyTapeBaseHeight: CGFloat = 150
+    /// Single-line prompt card: one line of text plus the bottom action band.
+    /// The response panel takes all remaining vertical space instead of the
+    /// prompt card growing to fill the window.
+    private static let promptCardHeight: CGFloat = 96
 
     /// Height at which the key tape keeps its normal size with the response
     /// panel open. Growing to this once (instead of on every toggle) keeps the
@@ -14705,16 +15790,31 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     private static let sessionRowHeight: CGFloat = 34
     private var sessionRowExtra: CGFloat { mode == .selfHost ? 44 : 0 }
 
-    /// The user owns the window height. The only adjustment made here is to
-    /// make room for the response panel when the window is too short for it.
-    private func syncResponsePanelHeight() {
-        guard responseExpanded, !isMinimized, !isCompact else { return }
-        var frame = window.frame
-        let target = max(comfortableHeight, window.minSize.height)
-        guard frame.height < target else { return }
+    /// Smallest window height the resize handles may produce in the current
+    /// response state. Lives in `window.minSize` because that is what the
+    /// handles clamp against: enforcing it only by snapping the frame made the
+    /// drag loop and the snap fight over the frame on every drag event (the
+    /// handle pinned one edge, the snap another) and the window jumped unevenly.
+    private var responseRoomFloor: CGFloat {
+        responseExpanded ? max(baseMinSize.height, comfortableHeight) : baseMinSize.height
+    }
 
-        let delta = target - frame.height
-        frame.size.height = target
+    /// The user owns the window height. The only adjustment made here is to make
+    /// room for the response panel when the window is too short for it — and
+    /// even that is expressed as a `minSize` floor the handles respect, so a
+    /// live drag is never fought mid-event.
+    private func syncResponsePanelHeight() {
+        guard !isMinimized, !isCompact else { return }
+        let floor = responseRoomFloor
+        if abs(window.minSize.height - floor) > 0.5 {
+            window.minSize = NSSize(width: window.minSize.width, height: floor)
+        }
+        guard responseExpanded else { return }
+        var frame = window.frame
+        guard frame.height < floor else { return }
+
+        let delta = floor - frame.height
+        frame.size.height = floor
         frame.origin.y -= delta          // keep the top edge pinned
         window.setFrame(frame, display: true)
     }
@@ -14748,12 +15848,16 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         let tabBarExtra: CGFloat = mode == .selfHost ? Theme.tabStripHeight : 0
         let headerBase = height - tabBarExtra
+        // Compact view hides the folder/model and sessions rows so the answer panel
+        // starts right under the top bar; their info moves to the footer and the
+        // slash commands replace their controls.
+        let compactChrome = isCompactView && !isMinimized
         // In RPC mode the collapsed window shows only the tab strip, so the
         // header contents go away. The window controls stay in the tab strip.
-        let collapseHeader = isMinimized && mode == .selfHost
+        let collapseHeader = (isMinimized && mode == .selfHost) || compactChrome
 
         let textY: CGFloat = Theme.footerHeight + 8
-        let sessionRow = sessionRowExtra
+        let sessionRow = compactChrome ? 0 : sessionRowExtra
         let responseVisible = responseExpanded && !isMinimized
         if responseVisible != responsePanelShown {
             responsePanelShown = responseVisible
@@ -14768,17 +15872,25 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         let headerRowY = headerBase - 10 - headerRowHeight
         let sessionRowHeight: CGFloat = 34
         let sessionRowY = headerRowY - 10 - sessionRowHeight
-        let inputTop = sessionRow > 0 ? sessionRowY - 12 : headerRowY - 12
+        let inputTop = compactChrome
+            ? headerBase - 12
+            : (sessionRow > 0 ? sessionRowY - 12 : headerRowY - 12)
         let responseRowHeight: CGFloat = 34
 
+        let keyY = textY
+        let keyHeight = Self.promptCardHeight
         var textHeight: CGFloat = 0
         if responseVisible {
-            let available = max(0, inputTop - textY - responseRowHeight - 8)
-            textHeight = max(Self.responsePanelHeight, available - Self.keyTapeBaseHeight)
+            let available = max(0, inputTop - keyY - keyHeight - responseRowHeight - 16)
+            textHeight = max(Self.responsePanelHeight, available)
         }
-        let responseRowY = responseVisible ? textY + textHeight + 8 : textY
-        let keyY = responseRowY + responseRowHeight + 8
-        let keyHeight = max(96, inputTop - keyY)
+        // The response area hangs down from the session row and its action row
+        // sits directly beneath the panel; the single-line input card is pinned
+        // above the footer (textbox at the bottom, response at the top).
+        let panelY = inputTop - textHeight
+        let responseRowY = responseVisible
+            ? panelY - responseRowHeight - 8
+            : keyY + keyHeight + 8
 
         // MARK: Top bar (profile + tabs + window controls)
 
@@ -14793,15 +15905,16 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         let iconSize: CGFloat = 30
         let iconGap: CGFloat = 4
-        let iconCount = 6
+        let iconCount = 8
         let clusterWidth = CGFloat(iconCount) * iconSize + CGFloat(iconCount - 1) * iconGap
         var iconX = width - 14 - clusterWidth
         let iconY = height - Theme.tabStripHeight + (Theme.tabStripHeight - iconSize) / 2
-        for button in [terminalButton, panelButton, hideButton, compactButton, minimizeButton, closeButton] {
+        for button in [terminalButton, panelButton, settingsButton, hideButton, compactButton, minimizeButton, maximizeButton, closeButton] {
             button.frame = NSRect(x: iconX, y: iconY, width: iconSize, height: iconSize)
             iconX += iconSize + iconGap
         }
         panelButton.isHidden = mode != .selfHost
+        settingsButton.isHidden = mode != .selfHost
         terminalButton.isHidden = false
         compactButton.isHidden = false
         topDivider.isHidden = mode != .selfHost
@@ -15006,11 +16119,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
 
         // MARK: Response row
 
-        responseButton.frame = NSRect(x: 16, y: responseRowY + 4, width: 118, height: 26)
-        responseDivider.frame = NSRect(x: 140, y: responseRowY + 8, width: 1, height: 18)
+        // Compact view widens the answer panel and its action row to the window edges.
+        let responseInset: CGFloat = compactChrome ? 6 : 16
+        responseButton.frame = NSRect(x: responseInset, y: responseRowY + 4, width: 118, height: 26)
+        responseDivider.frame = NSRect(x: responseInset + 124, y: responseRowY + 8, width: 1, height: 18)
 
         let responseIcon: CGFloat = 28
-        var responseIconX = width - 16 - responseIcon
+        var responseIconX = width - responseInset - responseIcon
         responseExpandButton.frame = NSRect(
             x: responseIconX,
             y: responseRowY + 3,
@@ -15041,7 +16156,7 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             height: 28
         )
 
-        let queryX: CGFloat = 152
+        let queryX: CGFloat = responseInset + 136
         let queryWidth = max(120, thinkingX - 8 - queryX)
         queryPopup.frame = NSRect(x: queryX, y: responseRowY, width: queryWidth, height: 34)
         queryPopup.isHidden = isMinimized || isCompact || sessionQueries.isEmpty
@@ -15050,18 +16165,18 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
             responseWebView.isHidden = true
             for tab in rpcTabs {
                 tab.webView.frame = NSRect(
-                    x: 16,
-                    y: textY,
-                    width: width - 32,
+                    x: responseInset,
+                    y: panelY,
+                    width: width - 2 * responseInset,
                     height: textHeight
                 )
                 tab.webView.isHidden = isMinimized || !(tab.id == activeRpcTabID && responseExpanded)
             }
         } else {
             responseWebView.frame = NSRect(
-                x: 16,
-                y: textY,
-                width: width - 32,
+                x: responseInset,
+                y: panelY,
+                width: width - 2 * responseInset,
                 height: textHeight
             )
             responseWebView.isHidden = isMinimized || !responseExpanded
@@ -15138,8 +16253,26 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     /// Dev-only: render the window to a PNG so the theme can be checked
     /// without screen-recording permission. Triggered by PI_OVERLAY_PREVIEW.
     func renderPreview(to path: String) {
+        // PI_OVERLAY_PREVIEW_DUMP_HTML writes the generated page (both styles) into
+        // the given directory, so a headless harness can drive the real renderer
+        // in a real WKWebView — the window bitmap cache does not capture webviews.
+        if let dumpDir = ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_DUMP_HTML"] {
+            try? FileManager.default.createDirectory(
+                atPath: dumpDir, withIntermediateDirectories: true
+            )
+            for style in [ResponseStyle.classic, ResponseStyle.terminal] {
+                let html = Self.markdownHTML(style: style)
+                try? html.write(
+                    to: URL(fileURLWithPath: dumpDir)
+                        .appendingPathComponent("page-\(style.rawValue).html"),
+                    atomically: true,
+                    encoding: .utf8
+                )
+            }
+        }
         let minimized = ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_MIN"] == "1"
         isMinimized = minimized
+        isCompactView = ProcessInfo.processInfo.environment["PI_OVERLAY_PREVIEW_COMPACT_VIEW"] == "1"
         // A tty overlay is already compact by the time the preview runs; resizing
         // it to the full height would render the capsule inside a tall window.
         if !isCompact {
@@ -15472,6 +16605,13 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
     }
 
     func windowDidResize(_ notification: Notification) {
+        // A drag while maximized un-maximizes: the frame no longer matches the
+        // rect we set, so the button must stop offering "restore".
+        if isMaximized, let rect = maximizedRect, rect != window.frame {
+            isMaximized = false
+            preMaximizeFrame = nil
+            updateMaximizeButton()
+        }
         if !isMinimized, !isCompact { expandedHeight = window.frame.height }
         layoutViews()
     }
@@ -15640,6 +16780,11 @@ final class OverlayController: NSObject, NSWindowDelegate, WKNavigationDelegate 
         if handleReloadCommand(chunk) { return }
         if handleTrustCommand(chunk) { return }
         if handleCompactCommand(chunk) { return }
+        if handleSessionCommand(chunk) { return }
+        if handleModelCommand(chunk) { return }
+        if handleThinkingCommand(chunk) { return }
+        if handleParallelCommand(chunk) { return }
+        if handleNewCommand(chunk) { return }
 
         // The command handlers above still run while compacting, but nothing else may
         // be sent: pi would abort the summary to take the prompt.

@@ -217,12 +217,16 @@ function sendUsage(ctx: ExtensionContext, force: boolean): void {
 
 	lastUsageSentAt = Date.now();
 	const usage = ctx.getContextUsage();
+	const model = ctx.model;
 	sendEvent({
 		type: "usage",
 		contextTokens: usage?.tokens ?? null,
 		contextWindow: usage?.contextWindow ?? 0,
 		tokensPerSecond: lastTokensPerSecond,
 		estimatedTokensPerSecond: lastEstimatedTokensPerSecond,
+		// Compact view's footer shows the folder and model where the header row used to.
+		cwd: ctx.cwd,
+		model: model ? `${model.provider}/${model.id}` : null,
 	});
 }
 

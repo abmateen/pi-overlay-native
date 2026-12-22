@@ -104,18 +104,28 @@ binary left by the old loose layout cannot shadow the installed app.
   `CommandPaletteDocumentView` — and inside them `y` grows downward. Note that
   `FlippedTextView` is *not* flipped despite its name. Mixing the two is the usual
   cause of "it drew off screen".
-- There is no Auto Layout. Every frame is computed in `layoutViews()` in one pass,
-  bottom-up: `textY` (panel bottom) → `textHeight` → `responseRowY` → `keyY` →
-  `keyHeight`, and top-down for the tab strip (`headerBase`, `headerRowY`,
-  `sessionRowY`, `inputTop`). `textY` is the single anchor; changing it moves the
-  panel, the response row, and the input card together.
+- There is no Auto Layout. Every frame is computed in `layoutViews()` in one pass:
+  the tab strip and header go top-down (`headerBase`, `headerRowY`, `sessionRowY`,
+  `inputTop`), then the response area hangs down from `inputTop` —
+  `panelY = inputTop - textHeight` → `responseRowY` — and the input card is pinned
+  above the footer at a fixed single-line height (`textY` = footer + 8,
+  `keyHeight = promptCardHeight`). `textY` and `inputTop` are the two anchors;
+  changing either moves the response panel, the response row, and the input card
+  together.
 - `baseMinSize`, `defaultWindowHeight`, `collapsedHeight`, `sessionRowExtra`,
-  `responsePanelHeight`, and `keyTapeBaseHeight` are the shared constants. Change a
+  `responsePanelHeight`, and `promptCardHeight` are the shared constants. Change a
   height constant and check the four places that set `window.minSize`: `init`,
   `toggleMinimize()`, the compact exit path, and `setCompactChrome()`.
-- Compact mode is a *different* layout (`layoutCompact`). A view that must not appear
+- Compact textbox mode is a *different* layout (`layoutCompact`). A view that must not appear
   there has to be added to the `hiddenViews` array; `isMinimized` is a separate flag
   and is handled inside `layoutViews`.
+- Compact *view* (`isCompactView`, toggled from the menu-bar `statusMenu`, saved as
+  `compact_view` in `ui.conf`) is a chrome mode inside `layoutViews()` — not
+  `layoutCompact`. It extends `collapseHeader` to hide the header row, sets
+  `sessionRow` to 0, widens the response inset, and mirrors folder/model/reasoning
+  or the status pill's message in the footer (`FooterView.infoParts`/`noticeText`,
+  composed in `updateFooter`). The **⚙** settings menu (session/model/thinking) and
+  `/session`, `/model`, `/thinking`, `/parallel`, `/new` replace the hidden controls.
 - `syncResponsePanelHeight()` runs at the top of `layoutViews()`, so any frame you
   set can be recomputed by the window resize path.
 
@@ -136,7 +146,9 @@ binary left by the old loose layout cannot shadow the installed app.
 `PI_OVERLAY_PREVIEW=/tmp/out.png ./pi-overlay-native --mode self` renders the window
 to PNG and exits; nothing is shown on screen and no pi child is spawned. Knobs:
 `PI_OVERLAY_PREVIEW_MIN`, `_RESPONSE`, `_PROCESSING`, `_COMPACT`, `_COMPACT_EXIT`,
-`_COMMANDS`, `_THINKING`, `_ERROR`.
+`_COMPACT_VIEW`, `_COMMANDS`, `_THINKING`, `_ERROR`, `_DUMP_HTML` (writes the generated page,
+both styles, into the named directory so a headless harness can drive the real
+renderer in a real WKWebView — the preview PNG can't capture webview content).
 
 `renderPreview` **seeds a fake tab** with fixed values. If your feature reads live
 state, either seed it there or the preview will show the seed and prove nothing.

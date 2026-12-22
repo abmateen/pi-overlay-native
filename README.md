@@ -11,30 +11,76 @@ in a directory you pick (`self` mode, the default when launched on its own).
 
 ## What it looks like
 
-The window is a light rounded card with a dark input area and a purple accent.
+The window is a light rounded card with a white input area (the same hairline border as the response panel) and a purple accent.
 The top bar holds the profile pill, tabs, **＋**, and an icon cluster on the
-right (terminal diagnostics, Response panel, hide, collapse, close). Under it
+right (terminal diagnostics, Response panel, settings, hide, collapse, maximize, close). Under it
 sit the status pill, the folder, model and reasoning dropdowns, and the pi/ssh
-PID chip, then the Sessions row and the large prompt card. A thin strip along the
+PID chip, then the Sessions row, the answer panel with its action row, and —
+pinned to the bottom edge — the single-line prompt card. A thin strip along the
 bottom edge shows the context window usage and the output token rate (see
 [Footer](#footer-context-usage-and-token-rate)).
 
 ```text
-[👤 daily ▾] [ ✓ pi-overlay-native × ] [ ● /tmp × ] [ ✓ api-server × ]  ＋      >_  ▤  👁  ▯  ⌄  ×
+[👤 daily ▾] [ ✓ pi-overlay-native × ] [ ● /tmp × ] [ ✓ api-server × ]  ＋      >_  ▤  ⚙  👁  ▯  ⌄  ⛶  ×
 READY  │  [📁 pi-overlay-native ▾]  [DeepSeek V4.1 ▾]  [🧠 high ▾]  [pi 42165]
 💬 Sessions  [fix markdown tables · Oct 24                    ▾]  ＋  ⟳
+ ▤ answer panel…
+ ▸ Response  │  [Latest answer ▾]  💡                           ⧉   ⤓   ⤢
 ┌────────────────────────────────────────────────────────────────────────┐
 │ type…                                                                  │
 │  🎤  🖼  📎                                              ⌘ ↵ Send   ✓ Done │
 └────────────────────────────────────────────────────────────────────────┘
- ▸ Response  │  [Latest answer ▾]  💡                           ⧉   ⤓   ⤢
- ▤ answer panel…
 ──────────────────────────────────────────────────────────────────────────
 ▮▮░░░░░  60.1k / 200k   ↓57.9k          ⚡1.2s   ≈ 14.2 tok/s
 ```
 
 In tty mode the label row shows the target terminal and window title instead of
 the folder/model controls, with the reasoning dropdown at its right end.
+
+Compact view (toggle in the menu-bar π menu) hides the label row and the Sessions
+row entirely and moves their information into the footer (see
+[Compact view](#compact-view)).
+
+### Compact view
+
+**Compact View** in the menu-bar π menu (saved as `compact_view` in `ui.conf`)
+hides the label row — status pill, folder, model, reasoning and PID chip — and
+the Sessions row, leaving the tab strip, the answer panel, the prompt card and
+the footer. The answer panel and its action row widen to a 6 pt inset instead of
+16 pt. It is separate from the capsule **▯ compact** textbox mode and from
+**⌄** collapse.
+
+- The folder, model and reasoning level move to the left of the footer strip as
+  `📁 folder · provider/model · thinking`. The folder truncates with `…` first,
+  then trailing parts drop out, before the context meter or rate is squeezed.
+  In tty mode the extension includes `cwd` and `model` in its `usage` event for
+  this.
+- Whenever the hidden status pill has something other than `READY` to say —
+  errors, busy refusals, switches, command results — that message is drawn in
+  the footer in the pill's colour instead of the info cluster (errors in red,
+  warnings orange, confirmations green).
+- The hidden row's controls are also available from the **⚙** settings button in
+  the top bar: its menu shows the current session, model and thinking level,
+  and lists saved sessions, available models and reasoning levels, plus
+  **New Session**, **Parallel Sessions** and **Refresh Models**.
+- The same actions remain available as slash commands (also listed in the
+  command palette):
+  - `/session` (also `/sessions`) — open a **Choose session** sheet listing the
+    saved conversations with the current one checked and preselected; Return or
+    double-click switches, Esc cancels. `/session [n|name]` switches directly
+    without the sheet: `n` is the 1-based list position, text matches the name,
+    preview or file name. Parallel sessions open the session as its own child as
+    usual.
+  - `/model [name]` — switch the active tab's model; no argument cycles through
+    the available models, text matches `provider/model`, the friendly name or
+    the provider. `/model thinking [level]` is the reasoning variant.
+  - `/thinking [level]` — set (or cycle, with no argument) the reasoning effort,
+    the same path as the 🧠 dropdown.
+  - `/parallel` — toggle Parallel sessions for the active tab (self mode only;
+    tty mode reports that it needs self mode).
+  - `/new` — start a new session (self mode; in tty mode pi's own command runs).
+  `/session`, `/model`, `/thinking` and `/new` are self-mode only; in tty mode
+  they are typed into the terminal for pi's TUI.
 
 ### Compact textbox mode
 
@@ -62,8 +108,9 @@ move it.
   screen), centred on the visible area. The capsule is never saved as that frame.
   Extra height goes to the
   Response panel while it is open; otherwise the textbox grows with the window.
-- The top-right icon cluster is **>_ diagnostics**, **▤ Response**, **👁 hide**,
-  **▯ compact**, **⌄/⌃ collapse/restore** and **× close**. **⌄** shrinks the overlay to just the
+- The top-right icon cluster is **>_ diagnostics**, **▤ Response**, **⚙ settings**,
+  **👁 hide**, **▯ compact**, **⌄/⌃ collapse/restore**, **⛶ maximize/restore** and
+  **× close**. **⌄** shrinks the overlay to just the
   top bar (56 pt tall); **👁** hides the window — it keeps its size, position,
   prompt and running pi sessions, and comes back from **Show Overlay** in the
   menu-bar icon's menu; **×** closes the overlay. In self mode these live in the
@@ -85,7 +132,8 @@ move it.
 - The menu-bar icon is just the π badge — no text next to it. The first-response
   clock lives in the window footer (see below); hovering the icon and the per-tab rows
   in its menu still report it, and with Parallel sessions on the Sessions dropdown
-  marks sessions that already have their own child with `●`.
+  marks sessions that already have their own child with `●`. Its menu also has
+  **Compact View** (see [Compact view](#compact-view)).
 - The **Sessions** row is a dropdown listing the saved conversations for the
   active tab's directory, newest first. Entries show the session name (or the
   first user message when the session has none) plus a timestamp; the current
@@ -164,7 +212,9 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **Clear Chat Messages (n)** | Profile menu: drop the queued chat messages for the active profile |
 | **Footer clock** | `⏳3s` while the active tab waits for its first visible output, then `🧠1.2s` (first reasoning token, shown with 💡 on) or `⚡3.6s` (first answer token, shown with 💡 off), left of the tok/s number |
 | **Parallel toggle next to ＋** | Sessions row, every self-mode profile: each session gets its own `pi` child in this tab, so switching sessions never interrupts a running turn. Saved per tab (`parallel` column in `profiles.conf`) |
-| **Response Style** | Menu-bar menu: `Classic (light)` or `Terminal (dark, mono)` answer rendering, saved to `ui.conf` |
+| **Response Style** | Menu-bar menu: `Classic (light)` or `Terminal (mono)` answer rendering (both white background, black text), saved to `ui.conf` |
+| **Compact View** | Menu-bar menu item: hide the status/folder/model row and the Sessions row, move folder/model/reasoning into the footer, and widen the answer panel; saved to `ui.conf`. Replace their controls with the **⚙** settings menu and `/session`, `/model`, `/thinking`, `/parallel` and `/new` |
+| **⚙ (settings)** | Top bar: configure **Session** (saved sessions, New Session, Parallel Sessions), **Model** (available models, Refresh Models) and **Thinking** (reasoning levels); works in compact view |
 | **Footer Lark pill** | IM profiles only: `● Lark 2/2 · 27 ev [Stop]` — channel event-stream state and a Start/Stop button for this profile's subscriptions (`lark-cli event consume`) |
 | **Menu-bar icon** | Pending/completed status across profiles (icon only; the timing stays in the footer, though the tooltip and tab rows report it). **Send Test Notification** (check that banners arrive), **Show Overlay**, **Restart Overlay**, open a profile/tab, or quit |
 | **Tab strip** | Switch between independent RPC sessions; **＋** opens a new tab |
@@ -176,6 +226,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **Backspace** | Delete the character or selection before the caret |
 | **▯ (compact)** | Shrink the overlay to a single rounded textbox on a transparent window; the **⤢** button above it restores the full UI. tty mode starts in this mode |
 | **⌄ / ⌃** in the top bar | Minimize the overlay to just the top bar / restore it |
+| **⛶ (maximize)** | Expand the window to the screen's usable area (menu bar and Dock excluded); click again to return to the previous frame |
 | **👁 (hide)** | Hide the window only; reopen it with **Show Overlay** from the menu-bar icon |
 | **>_ (diagnostics)** | Show the debug log, open `profiles.conf`, or open pi's agent folder |
 | **Send / Cancel** (⌘ ↵) | Send the pending prompt (same as Return). While a turn is running the same pill becomes **■ Cancel** and aborts it (same as Esc) |
@@ -183,7 +234,7 @@ Long output keeps its last 12 lines / 1400 characters and says how many earlier 
 | **💡 (thinking)** | Show/hide visible reasoning for the current answer; streams live while the turn is generating |
 | **Ctrl+C / Cmd+C in Response** | Copy the selected text from the rendered answer; with no selection, copy the whole response (including thinking when enabled) |
 | **Response icons** | Copy the answer (with thinking when enabled), save it as Markdown, or expand/collapse the panel |
-| **Footer strip** | Context window usage (current / total) and the output token rate — `≈` while streaming; hover for the exact numbers and percentage |
+| **Footer strip** | Context window usage (current / total) and the output token rate — `≈` while streaming; hover for the exact numbers and percentage. In compact view its left side shows `📁 folder · provider/model · thinking`, or the hidden status pill's message while one is showing |
 | **Notification click** | Brings the overlay back on the tab whose turn finished |
 | **Cmd + M** | Same as **▾ / ▴** |
 | **Drag edge or corner** | Resize the overlay; the size is remembered (the Response panel takes extra height while open) |
@@ -271,7 +322,7 @@ name, and it is hidden in compact mode.
 
 Typing `/` opens a small floating command list above the prompt card. For now
 it contains the discoverable **skills**, the **MCP** command, `/name`, `/reload`,
-`/trust`, and `/compact`:
+`/trust`, `/compact`, `/session`, `/model`, `/thinking`, `/parallel`, and `/new`:
 
 - `/skill` or `/skill:` lists the available `skill:name` commands; keep typing
   to filter.
@@ -295,6 +346,12 @@ it contains the discoverable **skills**, the **MCP** command, `/name`, `/reload`
   `/untrust` writes `false` and reloads the same way. A busy tab keeps the decision for its next launch
   (`TRUSTED — APPLIES WHEN PI STARTS`), and remote tabs refuse it — their trust
   store lives on the other machine.
+- `/session` (or `/sessions`), `/model`, `/thinking`, `/parallel`, `/new` —
+  the compact-view replacements for the hidden controls; see
+  [Compact view](#compact-view) for arguments. `/session` with no argument opens
+  the **Choose session** sheet; `/model` with no argument cycles. In the palette
+  `/new` and `/parallel` run at once; `/session` and `/model` insert a trailing
+  space for an optional argument.
 - `/compact [instructions]` compacts the active tab's session with the RPC
   `compact` command, the same summary pi writes for auto-compaction. Optional
   text focuses the summary, e.g. `/compact focus on the parser changes`.
@@ -512,10 +569,12 @@ The extension:
 - sends the session's prompt/answer pairs as `{"type":"queries","items":[...]}`,
 - sends the footer numbers as `{"type":"usage","contextTokens":60124,`
   `"contextWindow":200000,"tokensPerSecond":14.2,`
-  `"estimatedTokensPerSecond":11.3}` — pi's own context estimate
+  `"estimatedTokensPerSecond":11.3,"cwd":"/path/to/project",`
+  `"model":"provider/model"}` — pi's own context estimate
   (`getContextUsage()`) plus the output token rate for the streaming turn, either
   reported usage or the char-count estimate used while the provider has not
-  reported any, throttled to one line every 400 ms,
+  reported any, throttled to one line every 400 ms. `cwd` and `model` feed the
+  compact-view footer info; `model` is `null` when no model is selected,
 - sends the reasoning level as `{"type":"thinking","level":"medium",`
   `"levels":["off","low","medium","high"]}` on session start, model change, and
   level change, so the dropdown mirrors pi's effective level (see
@@ -1144,13 +1203,12 @@ rpc` child (a *slot* — its own process, transcript, thinking, footer numbers a
 
 ### Response style
 
-The answer panel renders markdown in one of two styles. `Classic` (default) is the
-light document look described above; `Terminal` is a dark, monospace, multi-colour look
-modelled on the pi TUI's answers — soft blue headings with a `#` prefix, amber bold,
-green inline code chips, blue bullets and orange numbers, console blocks with a tinted
-left border, dashed rules, and markdown tables drawn as Unicode boxes the way the pi TUI
-draws them (`┌─┬─┐` borders in blue, headers in amber) instead of as an HTML table —
-wide cells wrap to the panel width and shrink to fit. Classic keeps the HTML table.
+The answer panel renders markdown in one of two styles, both on a white background
+with black text. `Classic` (default) is the proportional document look described
+above; `Terminal` is a monospace look modelled on the pi TUI's answers — headings
+with a `#` prefix, dashed rules, and markdown tables drawn as Unicode boxes the way
+the pi TUI draws them (`┌─┬─┐` borders) instead of as an HTML table — wide cells wrap
+to the panel width and shrink to fit. Classic keeps the HTML table.
 
 Pick it in the menu-bar menu under **Response Style**, which is saved to
 `~/.config/pi-overlay/ui.conf`:
